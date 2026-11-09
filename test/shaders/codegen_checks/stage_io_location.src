@@ -16,3 +16,8 @@ fn void main() {
 # CHECK: define{{.*}}@fs_main{{.*}}!shader.io.location
 # CHECK-DAG: !{!"vUV", i32 5}
 # CHECK-DAG: !{!"FragColor", i32 3}
+
+# Same expectations on the MLIR path (irgen_riscv_mlir):
+# CHECK-MLIR: define{{.*}}@fs_main{{.*}}!shader.io.location
+# CHECK-MLIR-DAG: !{!"vUV", i32 5}
+# CHECK-MLIR-DAG: !{!"FragColor", i32 3}

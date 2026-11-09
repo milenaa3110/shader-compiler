@@ -1,0 +1,43 @@
+# discard_mesh_fs.src — cross-backend test of `discard` (paired with mesh_vs.src).
+#
+# NOT an animation and NOT part of the benchmark suite: rendered on the jeep
+# by test/script/compare_spirv_rv.sh (SPIR-V on Vulkan vs RISC-V, scalar and
+# packet mode). Fragments are discarded
+#   - after the colour has already been computed (the stored output of a
+#     discarded fragment must not reach the framebuffer),
+#   - in a branch, on bands of the world-space normal,
+#   - inside a loop.
+# The pattern follows the surface normal, not the screen position, so where a
+# near surface is discarded the surface behind it (the jeep overlaps itself)
+# usually is not: a discarded fragment must neither show nor write depth,
+# otherwise it hides what is behind it.
+#
+# uTime and uKd are declared like in mesh_fs.src: both hosts push / define
+# them (push-constant layout uTime @0, uKd @16; RISC-V host: extern uKd).
+
+uniform float uTime;
+uniform vec4 uKd;
+in vec3 vNormalWorld;
+in vec2 vUV;
+out vec4 FragColor;
+
+@entry @stage(fragment)
+fn void main() {
+    vec3 n = normalize(vNormalWorld);
+    float diff = clamp(dot(n, normalize(vec3(0.4, 0.8, 0.45))), 0.0, 1.0);
+    FragColor = vec4(uKd.x * (0.25 + 0.75 * diff), uKd.y * (0.25 + 0.75 * diff), uKd.z * (0.25 + 0.75 * diff), 1.0);
+
+    # Bands of the normal's x component.
+    if (fract(n.x * 3.0 + 0.5) < 0.3) {
+        discard;
+    }
+
+    # A discard inside a loop: patches of upward-facing, back-turned normals.
+    for (int k = 0; k < 3; k = k + 1) {
+        if (n.y > 0.55 + 0.15 * float(k) && n.z < -0.2) {
+            discard;
+        }
+    }
+
+    FragColor = vec4(FragColor.x * (0.8 + 0.2 * n.z * n.z), FragColor.y, FragColor.z * (0.9 + 0.1 * n.y), 1.0);
+}

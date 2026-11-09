@@ -5,15 +5,44 @@
 #include <cstring>
 
 // Strip named options before the hosts interpret their legacy positional args.
+// --size WxH, --frames N and --verts N override a host's compile-time
+// WIDTH/HEIGHT, NFRAMES and VERT_COUNT (0 = not given, keep the default), so
+// one binary can be measured at several resolutions (IP1 benchmarks).
+// --readback (Vulkan fragment host): copy every frame back to host memory, as
+// --video does, without encoding it — the cost a CPU consumer of the image pays.
+// --texture N (fragment hosts): bind procedural_texture.h's N x N texture to
+// sampler slot / binding 0 (linear filter, repeat), the same bytes on both.
 struct BenchmarkOptions {
     bool video = false;
     bool bench = false;
+    bool readback = false;
+    int texture = 0;
+    int width = 0, height = 0, frames = 0, verts = 0;
     BenchmarkOptions(int& argc, char** argv) {
         int dst = 1;
+        auto positive = [&](int& i, const char* what) {
+            char* end = nullptr;
+            long v = (++i < argc) ? std::strtol(argv[i], &end, 10) : 0;
+            if (i >= argc || *end || v <= 0) {
+                std::fprintf(stderr, "%s requires a positive integer\n", what);
+                std::exit(2);
+            }
+            return (int)v;
+        };
         for (int i = 1; i < argc; ++i) {
-            if (!std::strcmp(argv[i], "--video")) video = true;
+            if (!std::strcmp(argv[i], "--size")) {
+                if (++i == argc || std::sscanf(argv[i], "%dx%d", &width, &height) != 2 || width <= 0 || height <= 0) {
+                    std::fprintf(stderr, "--size requires WxH, e.g. 1024x1024\n");
+                    std::exit(2);
+                }
+            }
+            else if (!std::strcmp(argv[i], "--frames")) frames = positive(i, "--frames");
+            else if (!std::strcmp(argv[i], "--verts")) verts = positive(i, "--verts");
+            else if (!std::strcmp(argv[i], "--texture")) texture = positive(i, "--texture");
+            else if (!std::strcmp(argv[i], "--video")) video = true;
             else if (!std::strcmp(argv[i], "--no-video")) video = false;
             else if (!std::strcmp(argv[i], "--bench")) bench = true;
+            else if (!std::strcmp(argv[i], "--readback")) readback = true;
             else if (!std::strcmp(argv[i], "--packet-mode")) {
                 if (++i == argc || (std::strcmp(argv[i], "scalar") && std::strcmp(argv[i], "packet"))) {
                     std::fprintf(stderr, "--packet-mode requires scalar or packet\n");

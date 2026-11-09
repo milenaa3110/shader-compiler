@@ -1,0 +1,164 @@
+# glsl.dict — libFuzzer dictionary for parser_fuzz.
+#
+# Curated from the grammar itself rather than from libFuzzer's own
+# -print_final_stats suggestions: those are mined from whatever bytes happened
+# to improve coverage and come out full of binary noise and near-misses
+# ("lazout", "mct4z2", raw pointer fragments). Everything below is a token the
+# lexer or sema actually recognises, so a mutation that splices one in lands on
+# a real parse path instead of an error path.
+#
+#   ./build-fuzz/parser_fuzz -dict=test/fuzz/glsl.dict -max_total_time=300
+#
+# Sources: src/frontend/lexer/tokens.def (keywords, punctuation),
+# src/frontend/ast/builtin_types.def (type names), and the builtin dispatch in
+# codegen_state.cpp / emit_fs_packet.h (function names). Add to this when the
+# language grows — a token missing here is a parse path the fuzzer reaches only
+# by guessing it character by character.
+
+# ── Keywords ────────────────────────────────────────────────────────────────
+"break"
+"buffer"
+"compute"
+"const"
+"continue"
+"discard"
+"else"
+"entry"
+"false"
+"fn"
+"for"
+"fragment"
+"if"
+"in"
+"inout"
+"out"
+"readonly"
+"return"
+"stage"
+"struct"
+"true"
+"uniform"
+"vertex"
+"void"
+"while"
+"writeonly"
+
+# ── Layout qualifiers (not lexer keywords; matched by the parser) ────────────
+"layout"
+"location"
+"binding"
+"std140"
+"std430"
+"workgroup_size"
+
+# ── Scalar and vector types ─────────────────────────────────────────────────
+"bool"
+"double"
+"float"
+"int"
+"uint"
+"vec2"
+"vec3"
+"vec4"
+"ivec2"
+"ivec3"
+"ivec4"
+"uvec2"
+"uvec3"
+"uvec4"
+
+# ── Matrix types ────────────────────────────────────────────────────────────
+"mat2"
+"mat3"
+"mat4"
+"mat2x2"
+"mat2x3"
+"mat2x4"
+"mat3x2"
+"mat3x3"
+"mat3x4"
+"mat4x2"
+"mat4x3"
+"mat4x4"
+
+# ── Opaque types ────────────────────────────────────────────────────────────
+"sampler2D"
+"sampler2DArray"
+"sampler3D"
+"samplerCube"
+"image2D"
+"imageBuffer"
+
+# ── Builtin functions ───────────────────────────────────────────────────────
+"abs"
+"clamp"
+"cos"
+"cross"
+"determinant"
+"dot"
+"exp"
+"floor"
+"fract"
+"imageLoad"
+"imageStore"
+"inverse"
+"length"
+"log"
+"matrixCompMult"
+"max"
+"min"
+"mix"
+"mod"
+"normalize"
+"outerProduct"
+"pow"
+"sign"
+"sin"
+"smoothstep"
+"sqrt"
+"step"
+"tan"
+"texture"
+"textureLod"
+"transpose"
+
+# ── Stage builtins ──────────────────────────────────────────────────────────
+"gl_Position"
+"gl_FragCoord"
+"gl_VertexID"
+"gl_InstanceID"
+"gl_GlobalInvocationID"
+"gl_LocalInvocationID"
+"gl_WorkGroupID"
+"gl_NumWorkgroups"
+
+# ── Operators and punctuation ───────────────────────────────────────────────
+"&&"
+"||"
+"=="
+"!="
+"<="
+">="
+"<<"
+">>"
+"++"
+"--"
+"+="
+"-="
+"*="
+"/="
+"%="
+"->"
+"@entry"
+"@stage"
+
+# ── Fragments that put the above into a parseable shape ─────────────────────
+"fn void main() {"
+"@entry @stage(fragment)"
+"@entry @stage(vertex)"
+"@entry @stage(compute)"
+"layout(location=0)"
+"layout(binding=0)"
+"uniform float"
+"in vec2"
+"out vec4"

@@ -1,5 +1,5 @@
 # life_cs.src — Conway's Game of Life, one generation per dispatch.
-# Compiled by irgen_spirv to build/spirv/life.comp.spv.
+# Compiled by irgen_spirv_mlir to build/spirv/life.comp.spv.
 #
 # binding 0 = read grid (src), binding 1 = write grid (dst)
 # push constants: width, height

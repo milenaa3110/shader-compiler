@@ -8,7 +8,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT="$SCRIPT_DIR/../.."
 IRGEN="${IRGEN:-$ROOT/build/riscv/irgen_riscv}"
 SHADER_DIR="$ROOT/test/shaders/compiler_tests"
-LLVM_AS="${LLVM_AS:-llvm-as-18}"
+LLVM_AS="${LLVM_AS:-llvm-as-${LLVM_VER:-22}}"
 TMP_DIR="$(mktemp -d)"
 
 # ANSI terminal escape color codes.

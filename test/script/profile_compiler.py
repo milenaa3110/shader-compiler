@@ -6,6 +6,10 @@ For scalar/packet execution measurements use test/script/bench_packet_pipeline.p
 """
 import argparse,csv,hashlib,json,os,platform,random,re,shlex,shutil,statistics,subprocess,sys,time,tempfile
 from pathlib import Path
+# Versioned LLVM tool names follow the LLVM the compiler was built with
+# (build/packet_width.env LLVM_VER via bench_common.sh); 22 is the default.
+LLVM_VER=os.environ.get('LLVM_VER','22')
+OPT,LLC,CLANGXX,LLVM_AS=f'opt-{LLVM_VER}',f'llc-{LLVM_VER}',f'clang++-{LLVM_VER}',f'llvm-as-{LLVM_VER}'
 ROOT=Path(__file__).resolve().parents[2]
 PHASE=re.compile(r'\[shader-profile\] phase=(\w+) ms=([0-9.]+)')
 def stats(v): return {'median':statistics.median(v),'min':min(v),'max':max(v)}
@@ -52,12 +56,12 @@ def main():
 
     try:
         e=result['environment']
-        for tool in ['opt-18','llc-18','clang++-18','g++','llvm-as-18','spirv-val']: e[tool]=shutil.which(tool)
+        for tool in [OPT,LLC,CLANGXX,'g++',LLVM_AS,'spirv-val']: e[tool]=shutil.which(tool)
         e['git_head']=run(['git','rev-parse','HEAD'])[1].strip(); e['git_status']=run(['git','status','--short'])[1]
         e['cpu']=next((l.split(':',1)[1].strip() for l in Path('/proc/cpuinfo').read_text().splitlines() if l.startswith('model name')),'unknown')
         e['build_settings']=[l for l in (build/'CMakeCache.txt').read_text().splitlines() if re.match(r'^(CMAKE_BUILD_TYPE|CMAKE_CXX_FLAGS[^:]*|SHADER_PACKET_WIDTH|DZN_ICD):',l) and '-ADVANCED:' not in l]
-        e['llvm_version']=run(['opt-18','--version'])[1].strip()
-        irgen,spvgen=build/'riscv/irgen_riscv',build/'spirv/irgen_spirv'
+        e['llvm_version']=run([OPT,'--version'])[1].strip()
+        irgen,spvgen=build/'riscv/irgen_riscv',build/'spirv/irgen_spirv_mlir'
         anim=ROOT/'test/shaders/animations'
         synthetic=out/'stress_1000.src'
         synthetic.write_text('uniform float uTime; in vec2 vUV; out vec4 FragColor;\n@entry @stage(fragment) fn void main() {\nfloat v0 = vUV.x + uTime;\n'+''.join(f'float v{i} = v{i-1} * 1.00001 + vUV.y;\n' for i in range(1,1001))+'FragColor = vec4(v1000, vUV.x, vUV.y, 1.0);\n}\n')
@@ -68,7 +72,7 @@ def main():
             dest=out/f'{n}.{t}.raw'; run([x,dest],source=s); before=dest.read_bytes()
             run([x,dest],source=s,extra_env={'SHADER_PROFILE':'1'})
             if dest.read_bytes()!=before: raise RuntimeError(f'profiling changed output for {n}/{t}')
-            run(['llvm-as-18',dest,'-o',os.devnull] if t=='riscv' else ['spirv-val',dest],log=out/f'{n}.{t}.validation.log')
+            run([LLVM_AS,dest,'-o',os.devnull] if t=='riscv' else ['spirv-val',dest],log=out/f'{n}.{t}.validation.log')
             checks.append(f'{n}/{t}: profiling on/off output identical; validator passed')
         schedule=jobs*a.runs; random.Random(123).shuffle(schedule)
         for n,s,t,x in schedule:
@@ -83,18 +87,17 @@ def main():
                     ms,_,err=run([irgen,destination],source=synthetic,extra_env={'SHADER_PROFILE':'1'})
                     if i: result['io_samples'].append({'destination':label,'process_ms':ms,**{k:float(v) for k,v in PHASE.findall(err)}})
         print('Compiler phase measurements and output checks complete.',flush=True)
-        result['pipeline_samples']=[]; result['sincos_calls']={}
+        result['pipeline_samples']=[]
         for n in cases:
-            raw,opt,final,obj=[out/f'{n}{suffix}' for suffix in ['.riscv.raw','.opt.ll','.final.ll','.rv.o']]
-            stages=[('opt_O3',['opt-18','-O3','--enable-unsafe-fp-math','--fp-contract=fast','-time-passes','-S',raw,'-o',opt]),('sincos',['opt-18',f'-load-pass-plugin={build}/llvm/sincos_opt.so','-passes=sincos-opt','-time-passes','-S',opt,'-o',final]),('llc',['llc-18','-O3','--fp-contract=fast','-filetype=obj','-mtriple=riscv64-unknown-linux-gnu','-mattr=+m,+a,+f,+d,+v',final,'-o',obj])]
+            raw,opt,obj=[out/f'{n}{suffix}' for suffix in ['.riscv.raw','.opt.ll','.rv.o']]
+            stages=[('opt_O3',[OPT,'-O3','--fp-contract=fast','-time-passes','-S',raw,'-o',opt]),('llc',[LLC,'-O3','--fp-contract=fast','-filetype=obj','-mtriple=riscv64-unknown-linux-gnu','-mattr=+m,+a,+f,+d,+v',opt,'-o',obj])]
             for stage,cmd in stages:
                 samples=[]
                 for r in range(a.runs+1):
                     ms,_,_=run(cmd,log=out/f'{n}.{stage}.log')
                     if r: samples.append(ms)
                 result['pipeline_samples'].append({'case':n,'stage':stage,'samples_ms':samples})
-            run(['llvm-as-18',final,'-o',os.devnull])
-            result['sincos_calls'][n]=len(re.findall(r'\bcall\b[^\n]*@sincosf\(',final.read_text()))
+            run([LLVM_AS,opt,'-o',os.devnull])
         print('LLVM optimization and RISC-V code-generation timings complete.',flush=True)
         if a.perf:
             loop=out/'perf_compile_loop.py'
@@ -128,7 +131,7 @@ def main():
         for r in result['pipeline_samples']:
             s=stats(r['samples_ms']); lines.append(f'| {r["case"]} | {r["stage"]} | {s["median"]:.3f} | {s["min"]:.3f} | {s["max"]:.3f} |')
     lines+=['','## Checks','']+['- '+c for c in checks]
-    lines+=['','Raw samples: compiler_samples.csv, results.json. Exact commands: commands.json. LLVM pass detail: *.opt_O3.log and *.sincos.log. Optional CPU sampling: *.perf-report.txt.']
+    lines+=['','Raw samples: compiler_samples.csv, results.json. Exact commands: commands.json. LLVM pass detail: *.opt_O3.log. Optional CPU sampling: *.perf-report.txt.']
     for key,value in result.items():
         if key.endswith('_perf_unavailable'): lines+=['',key+': '+value]
     if errors: lines+=['','## Incomplete measurements','']+['```\n'+e+'\n```' for e in errors]

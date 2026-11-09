@@ -51,8 +51,9 @@ public:
     void end(VkCommandBuffer cmd) {
         if (pool) vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, pool, 1);
     }
-    void collect() {
-        if (!pool) return;
+    // Returns this pair's device time in ms, or -1 when it is unavailable.
+    double collect() {
+        if (!pool) return -1;
         uint64_t values[4]{};
         // WAIT_BIT is safe here — the caller already waited on the completion
         // fence. Without it a driver that publishes results lazily returns
@@ -63,14 +64,16 @@ public:
         if (result != VK_SUCCESS) {
             failed = true; lastResult = int(result);
             reason = "vkGetQueryPoolResults failed";
-            return;
+            return -1;
         }
         if (!values[1] || !values[3]) {
             failed = true;
             reason = "timestamps never became available";
-            return;
+            return -1;
         }
-        total += double(ticks(values[0], values[2], bits)) * period / 1e6;
+        const double ms = double(ticks(values[0], values[2], bits)) * period / 1e6;
+        total += ms;
+        return ms;
     }
     void clear() { total = 0; }
     void report(int units, const char* unit) const {

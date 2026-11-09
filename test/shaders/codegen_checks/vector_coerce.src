@@ -23,3 +23,7 @@ fn void main() {
 # CHECK-LABEL: define{{.*}}@mixi
 # CHECK: sitofp <3 x i32>
 # CHECK: fadd <3 x float>
+
+# MLIR path: scale is inlined; the scalar is broadcast and multiplied as <3 x float>.
+# CHECK-MLIR: shufflevector <3 x float>
+# CHECK-MLIR: fmul <3 x float>

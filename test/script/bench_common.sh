@@ -61,6 +61,12 @@ if [[ -f "$BUILD_DIR/packet_width.env" ]]; then source "$BUILD_DIR/packet_width.
 : "${SHADER_PACKET_WIDTH:=4}"
 export SHADER_PACKET_WIDTH
 
+# ── LLVM major version (from the same CMake-written env; default 22) ─────────
+# Versioned tool names (opt-NN, llc-NN, clang-NN) must match the LLVM the
+# compiler binaries were linked against; CMake records the major it found.
+: "${LLVM_VER:=22}"
+export LLVM_VER
+
 # ── Vulkan ICD (from the CMake-resolved build) ────────────────────────────────
 # On a host with no usable GPU ICD the loader silently falls back to lavapipe and
 # the "GPU" column becomes a CPU number with nothing marking it as such. If the

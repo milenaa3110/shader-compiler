@@ -18,3 +18,6 @@ fn void main() {
 # CHECK: store i32 %[[NEW]], ptr %i
 # The NEW value (not the pre-increment one) is what flows into `y`.
 # CHECK: store i32 %[[NEW]], ptr %y
+
+# MLIR path: folds to (new, new) = (6, 6).
+# CHECK-MLIR: store <4 x float> <float 6.000000e+00, float 6.000000e+00, float 0.000000e+00, float 1.000000e+00>

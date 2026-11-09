@@ -32,7 +32,10 @@ VKAPI_ATTR void VKAPI_CALL vkCmdWriteTimestamp(VkCommandBuffer, VkPipelineStageF
 }
 VKAPI_ATTR VkResult VKAPI_CALL vkGetQueryPoolResults(VkDevice, VkQueryPool, uint32_t, uint32_t count, size_t size, void* data, VkDeviceSize stride, VkQueryResultFlags flags) {
     assert(writes == 2 && count == 2 && size == 32 && stride == 16);
-    assert(flags == (VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WITH_AVAILABILITY_BIT));
+    // Mirrors vk_benchmark_timer.h, which also passes WAIT_BIT (the caller has
+    // already waited on the fence, so waiting here is a no-op in practice).
+    assert(flags == (VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WITH_AVAILABILITY_BIT |
+                     VK_QUERY_RESULT_WAIT_BIT));
     uint64_t values[4] = {0xfffffffe, 1, 3, available ? 1u : 0u};
     std::memcpy(data, values, sizeof(values));
     return available ? VK_SUCCESS : VK_NOT_READY;

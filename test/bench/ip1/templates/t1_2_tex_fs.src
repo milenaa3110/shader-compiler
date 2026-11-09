@@ -1,0 +1,29 @@
+# IP1 T1.2 — texture load: ${K} bilinear reads per pixel, ${ACCESS} access.
+# Generated from test/bench/ip1/templates/t1_2_tex_fs.src (seed ${SEED}).
+#
+# The host binds a ${TEX}x${TEX} RGBA8 UNORM texture (--texture ${TEX}) at
+# binding 0 with linear filtering and repeat addressing, identical bytes in
+# the same 4-byte layout on both backends (test/procedural_texture.h). The
+# reads are unrolled with
+# literal offsets written by the generator:
+#   ordered  vUV + a texel offset inside a small block: neighbouring pixels
+#            read neighbouring texels (cache friendly);
+#   random   vUV * S + offset with a different large S per read: neighbouring
+#            pixels land tens of texels apart (cache hostile).
+# The coordinates are continuous functions of vUV (no hashing), so the last-
+# bit differences between the two backends' interpolation move a sample by a
+# tiny fraction of a texel instead of to another texel. Repeat addressing
+# makes any coordinate valid, so no fract() is needed.
+
+uniform float uTime;
+uniform sampler2D tex;
+in vec2 vUV;
+out vec4 FragColor;
+
+@entry @stage(fragment)
+fn void main() {
+    vec2 uv = vUV + vec2(uTime * 0.001, 0.0);
+    vec4 sum = vec4(0.0, 0.0, 0.0, 0.0);
+${SAMPLES}
+    FragColor = vec4(sum.x * ${INV_K}, sum.y * ${INV_K}, sum.z * ${INV_K}, 1.0);
+}

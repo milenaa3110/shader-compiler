@@ -17,3 +17,8 @@ fn void main() {
 # CHECK-LABEL: define{{.*}}@shr
 # CHECK: ashr i32
 # CHECK-NOT: lshr i32
+
+# MLIR path: shr is inlined into fs_main; the shift itself must still be ashr.
+# CHECK-MLIR-LABEL: define{{.*}}@fs_main
+# CHECK-MLIR: ashr i32
+# CHECK-MLIR-NOT: lshr i32

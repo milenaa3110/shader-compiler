@@ -1,0 +1,30 @@
+# IP1 T1.3 — transcendental load: ${EVALS} evaluations of ${FUNC}() per pixel.
+# Generated from test/bench/ip1/templates/t1_3_transc_fs.src (ITERS=${ITERS}).
+#
+# Four independent vec4 chains, 16 ${FUNC}() evaluations per iteration. On
+# RISC-V the packet path goes through vec_math (vector sin/cos/exp), the
+# scalar path through libm; on the GPU through the driver's GLSL.std.450.
+# The argument map keeps every chain in a well-conditioned range:
+# sin/cos(x * 0.9 + 0.1) stays in [-1, 1], exp(-x * 0.5) in (0, 1].
+
+uniform float uTime;
+in vec2 vUV;
+out vec4 FragColor;
+
+@entry @stage(fragment)
+fn void main() {
+    vec4 a0 = vec4(vUV.x, vUV.y, uTime * 0.01, 0.5);
+    vec4 a1 = vec4(vUV.y, vUV.x, 0.25, uTime * 0.02);
+    vec4 a2 = vec4(0.75, vUV.x * vUV.y, vUV.x, 0.125);
+    vec4 a3 = vec4(vUV.y * 0.5, 0.375, uTime * 0.03, vUV.x);
+    vec4 m = vec4(${MUL}, ${MUL}, ${MUL}, ${MUL});
+    vec4 b = vec4(${ADD}, ${ADD}, ${ADD}, ${ADD});
+    for (int i = 0; i < ${ITERS}; i = i + 1) {
+        a0 = ${FUNC}(a0 * m + b);
+        a1 = ${FUNC}(a1 * m + b);
+        a2 = ${FUNC}(a2 * m + b);
+        a3 = ${FUNC}(a3 * m + b);
+    }
+    vec4 s = a0 + a1 + a2 + a3;
+    FragColor = vec4(fract(s.x * 3.0), fract(s.y * 3.0), fract((s.z + s.w) * 1.5), 1.0);
+}

@@ -27,8 +27,8 @@ done
 
 IRGEN="$BUILD_DIR/riscv/irgen_riscv"
 [ -x "$IRGEN" ] || { echo "no $IRGEN — build irgen_riscv first" >&2; exit 1; }
-OPT="$(command -v opt-18 || command -v opt-17 || command -v opt || true)"
-LLC="$(command -v llc-18 || command -v llc-17 || command -v llc || true)"
+OPT="$(command -v "opt-${LLVM_VER:-22}" || command -v opt || true)"
+LLC="$(command -v "llc-${LLVM_VER:-22}" || command -v llc || true)"
 [ -n "$OPT" ] && [ -n "$LLC" ] || { echo "opt/llc not found" >&2; exit 1; }
 
 ANIM="$ROOT/test/shaders/animations"
@@ -53,9 +53,8 @@ for name in "${SHADERS[@]}"; do
         continue
     fi
 
-    # Same pipeline the build uses, minus the sincos plugin (it only rewrites the
-    # scalar form and would not change the packet body).
-    "$OPT" -O3 --enable-unsafe-fp-math --fp-contract=fast -S "$ll" -o "$TMP/$name.opt.ll" 2>/dev/null
+    # Same pipeline the build uses (opt -O3, then llc).
+    "$OPT" -O3 --fp-contract=fast -S "$ll" -o "$TMP/$name.opt.ll" 2>/dev/null
     "$LLC" -O3 --fp-contract=fast -relocation-model=pic \
            -mtriple=riscv64-unknown-linux-gnu -mattr=+m,+a,+f,+d,+v \
            "$TMP/$name.opt.ll" -o "$TMP/$name.s" 2>/dev/null || {

@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
 # run_spirv_val.sh - spirv-val conformance runner for every emitted SPIR-V module
 #
-# llvm-as (run_tests.sh) proves the LLVM IR is well-formed and FileCheck
-# (run_ir_checks.sh) pins its shape, but neither says anything about the .spv
-# the SPIR-V backend writes. emit_spirv_from_ir.h fails silently by design
-# (typeFor returns 0, lowerConstant falls back to OpConstantNull, the binary-op
-# switch defaults to FAdd) — a malformed module lands on disk and the driver
-# still reports success. This is the only gate that catches that.
+# Validates the .spv modules the build registered (the `spirv-validate` target
+# builds them with irgen_spirv_mlir and passes this tree's SPV_DIR; run by
+# hand, SPV_DIR defaults to build/spirv). MLIR verifies the spirv dialect, but
+# only spirv-val checks the serialized module against the Vulkan rules (e.g.
+# the format-less storage-image capabilities spirv-update-vce does not add).
+# test/script/run_mlir_spirv_tests.sh does the same over every source file.
 
 set -euo pipefail
 

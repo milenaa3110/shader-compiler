@@ -5,7 +5,7 @@
 set -uo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT="$SCRIPT_DIR/../.."
-IRGEN="$ROOT/build/riscv/irgen_riscv"
+IRGEN="${IRGEN:-$ROOT/build/riscv/irgen_riscv}"
 TMP="$(mktemp -d)"; trap 'rm -rf "$TMP"' EXIT
 
 # ANSI colors

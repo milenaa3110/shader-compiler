@@ -24,9 +24,10 @@ fn void main() {
     if (gx >= uW || gy >= uH) return;
 
     # Pixel centre. Y is inverted so the image matches the fragment variant:
-    # there vUV comes from quad_vs, which negates gl_Position.y for Vulkan's NDC
-    # while leaving vUV alone, so framebuffer row 0 carries vUV.y == 1. A compute
-    # dispatch has no NDC to invert, so the flip has to be explicit here.
+    # there vUV comes from scene_vs, whose gl_Position (OpenGL convention, y
+    # up) puts vUV.y == 1 on framebuffer row 0 on both backends (the SPIR-V
+    # backend converts it to Vulkan's y-down NDC). A compute dispatch has no
+    # NDC, so the flip has to be explicit here.
     float uvx = (float(gx) + 0.5) / float(uW);
     float uvy = 1.0 - (float(gy) + 0.5) / float(uH);
 

@@ -70,21 +70,11 @@ Value* dotFloatVector(IRBuilder<>& B, Value* a, Value* b) {
 }
 
 static Value* createUnaryIntrinsic(IRBuilder<>& B, Intrinsic::ID iid, Value* x) {
-#if LLVM_VERSION_MAJOR >= 16
     return B.CreateUnaryIntrinsic(iid, x);
-#else
-    Function* F = Intrinsic::getDeclaration(B.GetInsertBlock()->getModule(), iid, { x->getType() });
-    return B.CreateCall(F, { x });
-#endif
 }
 
 static Value* createBinaryIntrinsic(IRBuilder<>& B, Intrinsic::ID iid, Value* a, Value* b) {
-#if LLVM_VERSION_MAJOR >= 16
     return B.CreateBinaryIntrinsic(iid, a, b);
-#else
-    Function* F = Intrinsic::getDeclaration(B.GetInsertBlock()->getModule(), iid, { a->getType() });
-    return B.CreateCall(F, { a, b });
-#endif
 }
 
 // Lowering GLSL matrix builtins to primitive LLVM vector/scalar operations.
@@ -463,19 +453,9 @@ Value* codegenBuiltin(IRBuilder<>& B,
         Value* arg = args[0];
         Type* argTy = arg->getType();
 
-        // scalar float/double
-        if (argTy->isFloatTy() || argTy->isDoubleTy()) {
-            Type* retTy = argTy;
-            Function* sqrtFn = Intrinsic::getDeclaration(M, Intrinsic::sqrt, {retTy});
-            return B.CreateCall(sqrtFn, {arg}, "sqrt");
-        }
-
-        // vector float/double
-        if (auto* VT = dyn_cast<FixedVectorType>(argTy)) {
-            Type* retTy = VT;
-            Function* sqrtFn = Intrinsic::getDeclaration(M, Intrinsic::sqrt, {retTy});
-            return B.CreateCall(sqrtFn, {arg}, "sqrt");
-        }
+        // scalar or vector float/double — llvm.sqrt is overloaded on the operand type
+        if (argTy->isFloatTy() || argTy->isDoubleTy() || isa<FixedVectorType>(argTy))
+            return B.CreateUnaryIntrinsic(Intrinsic::sqrt, arg, nullptr, "sqrt");
 
         return nullptr;
     }

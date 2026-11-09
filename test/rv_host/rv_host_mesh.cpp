@@ -157,6 +157,8 @@ int main(int argc, char** argv) {
         /*indices=*/mesh.indices.data(),
         /*index_count=*/(int)mesh.indices.size(),
     };
+    // Back-face culling, as the Vulkan mesh host (CULL_MODE_BACK, CCW front).
+    desc.cull = CullMode::Back;
 
     mkdir("result", 0755);
     std::vector<unsigned char> img(WIDTH * HEIGHT * 3);

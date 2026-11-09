@@ -10,6 +10,7 @@
 //   OMP_NUM_THREADS=8 qemu-riscv64-static -L /usr/riscv64-linux-gnu ./mandelbrot.rv
 
 #include "../benchmark_options.h"
+#include "../procedural_texture.h"
 #include "../../src/runtime/pipeline_runtime.h"
 #include "../../src/runtime/pipeline_abi.h"
 #include "../../src/common/error_utils.h"
@@ -50,10 +51,27 @@ int main(int argc, char** argv) {
     BenchmarkWallTime wallTime;
     BenchmarkOptions options(argc, argv);
     report_vector_config();
-    constexpr int W = WIDTH, H = HEIGHT;
+    // Compile-time defaults, overridable per run (--size, --frames, --verts).
+    const int W = options.width ? options.width : WIDTH;
+    const int H = options.height ? options.height : HEIGHT;
+    const int nframes = options.frames ? options.frames : NFRAMES;
+    const int nverts = options.verts ? options.verts : VERT_COUNT;
+    std::printf("[" ANIM_NAME "] %dx%d, %d frames, %d vertices\n", W, H, nframes, nverts);
+    // --texture N: slot 0 gets the same bytes the Vulkan host uploads, in the
+    // same RGBA8 UNORM layout (4 bytes per texel, not floats), sampled linear +
+    // repeat as the Vulkan sampler does.
+    std::vector<uint8_t> texels;
+    if (options.texture) {
+        const int n = options.texture;
+        texels = procedural_texture_rgba8(n);
+        bind_texture_rgba8(0, texels.data(), n, n);
+        std::printf("[" ANIM_NAME "] texture %dx%d RGBA8 bound to slot 0\n", n, n);
+    }
     mkdir("result", 0755);
-    std::vector<unsigned char> img(W * H * 3);
-    PipelineDesc desc{W, H, /*vert_count=*/VERT_COUNT,
+    std::vector<unsigned char> img((size_t)W * H * 3);
+    // desc.cull stays CullMode::None, as the Vulkan fragment host
+    // (CULL_MODE_NONE): terrain's triangles are clockwise on screen.
+    PipelineDesc desc{W, H, /*vert_count=*/nverts,
                        /*vbuf=*/nullptr, /*indices=*/nullptr, /*index_count=*/0};
     double total_ms = 0.0;
 
@@ -67,7 +85,7 @@ int main(int argc, char** argv) {
         W, H, FPS);
     FILE* ffpipe = nullptr;
 
-    for (int frame = 0; frame < NFRAMES; ++frame) {
+    for (int frame = 0; frame < nframes; ++frame) {
         uTime = frame / (float)FPS;
 
         auto t0 = std::chrono::high_resolution_clock::now();
@@ -80,14 +98,17 @@ int main(int argc, char** argv) {
             ffpipe = popen(ff_cmd, "w");
             if (!ffpipe) { logError("Cannot open ffmpeg pipe"); return 1; }
         }
-        if (ffpipe) std::fwrite(img.data(), 1, W * H * 3, ffpipe);
+        if (ffpipe) std::fwrite(img.data(), 1, (size_t)W * H * 3, ffpipe);
+        const PipelinePhaseTimes& ph = pipeline_last_phases;
         std::cout << "[" ANIM_NAME "] frame " << frame
-                  << " t=" << uTime << "  " << ms << " ms\n";
+                  << " t=" << uTime << "  " << ms << " ms  phases vertex " << ph.vertex_ms
+                  << " clear " << ph.clear_ms << " setup " << ph.setup_ms
+                  << " raster " << ph.raster_ms << "\n";
     }
 
     if (ffpipe) pclose(ffpipe);
 
-    double avg = total_ms / NFRAMES;
+    double avg = total_ms / nframes;
     std::cout << "[" ANIM_NAME "] RISC-V avg: " << avg << " ms/frame  ("
               << (1000.0 / avg) << " fps simulated)\n";
     if (options.video) std::cout << "[" ANIM_NAME "] MP4: result/" ANIM_NAME "_rv.mp4\n";

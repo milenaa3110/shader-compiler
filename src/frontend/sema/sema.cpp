@@ -1253,7 +1253,8 @@ void SemanticAnalyzer::checkStageVarLocations(
       // A matCxR spans C consecutive locations, so reserving only the first
       // would let `layout(location=0) out mat4 M; layout(location=1) out vec4 C;`
       // report clean while actually aliasing. This mirrors the backend
-      // allocators in emit_spirv_from_ir.h — the two must stay in step.
+      // allocator (buildInterface in src/mlir/ShaderToSPIRV.cpp) — the two
+      // must stay in step.
       for (int k = 0; k < slots; ++k) {
         auto [it, inserted] = used.emplace(loc + k, s->Name);
         if (!inserted && it->second != s->Name) {

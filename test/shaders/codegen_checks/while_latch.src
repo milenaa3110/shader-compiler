@@ -23,3 +23,9 @@ fn void main() {
 # CHECK: while.body:
 # CHECK: while.latch:
 # CHECK-NEXT: br label %while.cond
+
+# MLIR path: the loop is scf.while → cf; mem2reg leaves phis, no allocas.
+# CHECK-MLIR-NOT: alloca
+# CHECK-MLIR: phi i32
+# CHECK-MLIR: icmp slt i32
+# CHECK-MLIR: br i1

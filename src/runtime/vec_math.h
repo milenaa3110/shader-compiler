@@ -44,4 +44,9 @@ void __vcosf(const vfloat* x, vfloat* out);
 void __vexpf(const vfloat* x, vfloat* out);
 void __vlogf(const vfloat* x, vfloat* out);
 
+// texture(sampler2D, uv) for W lanes: the filter of tex_inline.cpp
+// (linear, repeat, texel centres) on slot `slot`; out[0..3] receive the
+// R, G, B, A vectors.
+void __vtex2d_sample(int slot, const vfloat* u, const vfloat* v, vfloat* out);
+
 }  // extern "C"

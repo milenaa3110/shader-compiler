@@ -22,3 +22,7 @@ fn void main() {
 # CHECK: store float %{{.*}}, ptr %x
 # The call passes y's address, and y is reloaded afterwards (sees the new value).
 # CHECK: call void @inc(ptr %y)
+
+# MLIR path: inc is inlined and the inout write-back folds: y == 6.
+# CHECK-MLIR-NOT: call void @inc
+# CHECK-MLIR: store <4 x float> splat (float 6.000000e+00)

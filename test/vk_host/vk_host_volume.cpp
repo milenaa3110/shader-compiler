@@ -10,7 +10,7 @@
 // Shader interface (see `spirv-dis result/volume.frag.spv`):
 //   push constant  { float uTime }        offset 0, vertex+fragment
 //   set 0 binding 0  combined image sampler, OpTypeImage %float 3D
-//   in  vec2 vUV     location 0 (from quad_vs)
+//   in  vec2 vUV     location 0 (from scene_vs, built as quad.vert.spv)
 //   out vec4         location 0
 
 #include "vk_benchmark_timer.h"

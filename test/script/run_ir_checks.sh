@@ -8,7 +8,9 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT="$SCRIPT_DIR/../.."
 IRGEN="${IRGEN:-$ROOT/build/riscv/irgen_riscv}"
 CHECK_DIR="$ROOT/test/shaders/codegen_checks"
-FILECHECK="${FILECHECK:-FileCheck-18}"
+FILECHECK="${FILECHECK:-FileCheck-${LLVM_VER:-22}}"
+# CHECK (irgen_riscv) or CHECK-MLIR (irgen_riscv_mlir): each .src carries both.
+CHECK_PREFIX="${CHECK_PREFIX:-CHECK}"
 TMP_DIR="$(mktemp -d)"
 
 GREEN="\033[0;32m"; RED="\033[0;31m"; CYAN="\033[0;36m"; RESET="\033[0m"
@@ -56,7 +58,7 @@ run_check() {
 
     # Pipe generated text IR into FileCheck to match directives against the source.
     local fc_out
-    if fc_out=$("$FILECHECK" "$src" < "$tmp_cwd/module.ll" 2>&1); then
+    if fc_out=$("$FILECHECK" --check-prefix="$CHECK_PREFIX" "$src" < "$tmp_cwd/module.ll" 2>&1); then
         log "  ${GREEN}PASS${RESET}  ${name}"
         PASS=$((PASS + 1))
     else

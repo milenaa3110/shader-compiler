@@ -12,7 +12,6 @@ A shader written in the custom `.src` language is compiled all the way to a rend
 shader.src
    │
    ├─ build/riscv/irgen_riscv ──► vs.ll + fs.ll ──► llvm-link ──► opt -O3
-   │                                                         + sincos-opt pass plugin
    │                                                                    │
    │                                                                  llc-18
    │                                                                    │
@@ -24,7 +23,7 @@ shader.src
    │                                                                    │
    │                                                  QEMU ──► frames ──► MP4
    │
-   └─ build/spirv/irgen_spirv ──► LLVM IR ──► emit_spirv_from_ir ──► .spv
+   └─ build/spirv/irgen_spirv_mlir ──► shader dialect ──► spirv dialect ──► .spv
                                                                        │
                                             build/spirv/spirv_vulkan_*_host
                                             + Vulkan API (LavaPipe / iGPU / dGPU)
@@ -32,9 +31,11 @@ shader.src
                                                               frames ──► MP4
 ```
 
-The SPIR-V backend is hand-rolled: there is no `glslangValidator`, no `llvm-spirv`,
-no LLVM SPIR-V target. The LLVM IR module is walked by `emit_spirv_from_ir.h` and
-SPIR-V bytecode is emitted word-by-word.
+The SPIR-V backend goes through MLIR: the AST is built into the `shader`
+dialect, lowered by `convert-shader-to-spirv` (`src/mlir/ShaderToSPIRV.cpp`)
+plus MLIR's standard conversions, and serialized by MLIR's SPIR-V serializer —
+no `glslangValidator`, no `llvm-spirv`. (Until 2026-11-08 a hand-written
+LLVM IR → SPIR-V emitter, `emit_spirv_from_ir.h`, did this; it was removed.)
 
 ---
 
@@ -85,8 +86,6 @@ SPIR-V bytecode is emitted word-by-word.
 | File | Role |
 |------|------|
 | `main_lib_riscv.cpp` | Entry point for `irgen_riscv` — LLVM IR is emitted with `riscv64` target triple and RVV feature flags; VS+FS+CS trampolines are emitted for the pipeline ABI |
-| `main_lib_spirv.cpp` | Entry point for `irgen_spirv` — the same AST → LLVM IR codegen as `irgen_riscv` is run, then SPIR-V binary is emitted directly via `emit_spirv_from_ir.h` |
-| `emit_spirv_from_ir.h` | LLVM IR → SPIR-V binary translator. Types/constants, structured control flow, push constants for `uniform float`, runtime-sized SSBOs (`Uniform` storage class with `BufferBlock` decoration) for compute shaders, vertex input attributes, fragment output `Location 0`, and GLCompute `LocalSize` from `!shader.workgroup_size` metadata are handled |
 | `emit_trampolines.h` | `vs_invoke(vid, iid, flat_in, flat_in_d, flat_out)` / `fs_invoke(fragcoord, varyings, flat_out, flat_out_d)` trampolines are emitted, plus the layout constants `vs_total_floats`, `vs_varying_floats`, `vs_input_floats`/`vs_input_doubles`, `fs_output_floats`/`fs_output_doubles` (64-bit `double` I/O is carried in the `_d` regions on the non-interpolated surfaces). `cs_invoke` and `cs_dispatch_row` are also emitted for compute shaders |
 | `emit_fs_packet.h` | **SPMD packetizer (Route B).** A width-4 `fs_packet`/`vs_packet` is emitted, by which 4 fragments/vertices are run per call, one per SIMD lane (struct-of-arrays). One stage-agnostic engine is reused: arithmetic, swizzles, math builtins, `if`/`else`+loops+`break`/`continue` via execution masks, `discard` (liveness side-channel), texture gather. For shaders outside the subset the emission is abandoned (no `*_packet` is emitted) and the scalar path is used by the runtime. Selected at run time by `SHADER_PACKET=1` |
 
@@ -95,13 +94,8 @@ SPIR-V bytecode is emitted word-by-word.
 |------|------|
 | `pipeline_abi.h` | Stable C ABI between the software rasterizer and a compiled VS+FS pipeline module: `vs_invoke` / `fs_invoke` declarations and the `vs_total_floats` / `vs_varying_floats` / `vs_input_floats` / `fs_output_floats` layout constants |
 | `pipeline_runtime.h` | `PipelineDesc { width, height, vert_count, vbuf, indices, index_count, vbuf_d, first_index, clear }` and the `bind_texture` API used by software texture sampling |
-| `pipeline_runtime.cpp` | Software rasterizer — two-pass **tile-based** design. Pass 1 (parallel over triangles): the vertex shader is run for every vertex, then for each triangle its screen-space setup is computed, back-facing / off-screen / degenerate cases are culled, and survivors are binned into the 32×32 screen tiles their bbox overlaps. Pass 2 (parallel over tiles): each tile is owned by one thread and its bin is rasterised with perspective-correct interpolation — no per-triangle barrier and no z-buffer race, so multi-million-triangle meshes are handled. **FS/VS dispatch is batched**: when `SHADER_PACKET=1` and the shader packetized, accepted fragments / vertices are collected into width-4 SoA groups and run through `fs_packet`/`vs_packet` (weak symbols; scalar `fs_invoke`/`vs_invoke` fallback otherwise) — bit-identical to the scalar path |
+| `pipeline_runtime.cpp` | Software rasterizer — two-pass **tile-based** design. Pass 1 (parallel over triangles): the vertex shader is run for every vertex, then for each triangle its screen-space setup is computed, off-screen and degenerate triangles are dropped and back or front faces are culled as the host asks (`PipelineDesc::cull`, default none, like Vulkan), and survivors are binned into the 32×32 screen tiles their bbox overlaps. Pass 2 (parallel over tiles): each tile is owned by one thread and its bin is rasterised with perspective-correct interpolation — no per-triangle barrier and no z-buffer race, so multi-million-triangle meshes are handled. **FS/VS dispatch is batched**: when `SHADER_PACKET=1` and the shader packetized, accepted fragments / vertices are collected into width-4 SoA groups and run through `fs_packet`/`vs_packet` (weak symbols; scalar `fs_invoke`/`vs_invoke` fallback otherwise) — bit-identical to the scalar path |
 | `tex_inline.cpp/.h` | Bilinear texture sampler (`__tex_lookup`, `__tex2d_sample`). Compiled to LLVM bitcode and `llvm-link`'d into each shader module before `opt -O3`, so the `always_inline` sampler bodies are expanded directly into the fragment shader's hot loop. `g_tex` storage and the host-facing `bind_texture` are kept in `pipeline_runtime.cpp` |
-
-### `src/passes/`
-| File | Role |
-|------|------|
-| `sincos_opt.cpp` | LLVM pass plugin loaded by `opt-18 --load-pass-plugin`. Functions are scanned for `llvm.sin.f32(X)` + `llvm.cos.f32(X)` pairs and they are replaced with a single `sincosf(X, &s, &c)` call. Run after `opt -O3` (by which identical arguments are unified via GVN), so pairs are reliably detected |
 
 ### `src/common/` (error helpers)
 | File | Role |
@@ -139,14 +133,13 @@ SPIR-V bytecode is emitted word-by-word.
 | `diverge_fs.src` | FS | Branch-divergence stress test |
 | `texture_test_fs.src` | FS | Texture sampling (RISC-V) |
 | `texture_test_gpu_fs.src` | FS | Texture sampling (Vulkan) |
-| `terrain_vs.src` | VS | 32×32 animated terrain mesh — RISC-V build (no Y flip) |
-| `terrain_vs_vk.src` | VS | Terrain — Vulkan build (Y negated for Vulkan NDC, Vulkan z in [0,1]) |
+| `terrain_vs.src` | VS | 32×32 animated terrain mesh (both backends) |
 | `terrain_fs.src` | FS | Pass-through fragment shader for terrain (outputs `vColor`) |
-| `quad_vs.src` | VS | Screen-covering quad used as the VS for all fragment-only animations |
+| `pipeline/scene_vs.src` | VS | Screen-covering quad used as the VS for all fragment-only animations, on both backends (built as `quad.vert.spv` for Vulkan) |
 | `mesh_vs.src` | VS | Indexed-mesh VS — `aPos`/`aNormal`/`aUV` are read from a VBO and a Y-axis orbit + perspective projection is applied. The same source is compiled for GPU and CPU; a negative-height viewport is used by the Vulkan host so that Vulkan's NDC convention is handled |
 | `mesh_fs.src` | FS | Textured mesh fragment shader — a `map_Kd` albedo is sampled and combined with Lambert + Blinn-Phong + fresnel rim lighting, modulated by the per-material `uKd` |
-| `life_cs.src` | CS | Game of Life compute shader — compiled via `irgen_spirv` (SPIR-V) and `irgen_riscv` (RISC-V) |
-| `blur_cs.src` | CS | 5-tap horizontal Gaussian blur — compiled via `irgen_spirv` and `irgen_riscv` |
+| `life_cs.src` | CS | Game of Life compute shader — compiled via `irgen_spirv_mlir` (SPIR-V) and `irgen_riscv` (RISC-V) |
+| `blur_cs.src` | CS | 5-tap horizontal Gaussian blur — compiled via `irgen_spirv_mlir` and `irgen_riscv` |
 
 ### `test/assets/`
 3D mesh data consumed by the indexed-mesh demo:
@@ -199,14 +192,13 @@ Vulkan host programs — run on the host CPU; the GPU is driven via the Vulkan A
 |------|----------|
 | `build/riscv/irgen_riscv` | Compiler binary — riscv64 IR + trampolines |
 | `build/riscv/` | RISC-V intermediates (`.ll`, `.gvn.ll`, `.opt.ll`, `.o`) and `.rv` binaries |
-| `build/spirv/irgen_spirv` | Compiler binary — SPIR-V emitter |
+| `build/spirv/irgen_spirv_mlir` | Compiler binary — SPIR-V (MLIR path) |
 | `build/spirv/spirv_vulkan_host` | Vulkan animation host |
 | `build/spirv/spirv_vulkan_compute_host` | Vulkan compute (blur) host |
 | `build/spirv/spirv_vulkan_life_host` | Vulkan Game of Life host |
 | `build/spirv/spirv_vulkan_texture_host` | Vulkan texture host |
 | `build/spirv/spirv_vulkan_mesh_host` | Vulkan indexed-mesh host |
 | `build/spirv/` | Compiled SPIR-V bytecode (`.spv`) |
-| `build/llvm/sincos_opt.so` | LLVM pass plugin |
 | `build/llvm/` | Compiler object files |
 
 ---
@@ -244,9 +236,6 @@ Every `.src` shader is taken through five stages before it becomes a `.o` object
 build/riscv/irgen_riscv < shader.src         # parse → AST → raw LLVM IR  (.ll)
 llvm-link-18 vs.ll fs.ll                     # merge vertex + fragment modules
 opt-18 -O3                                   # GVN, CSE, instcombine, SROA, fast-math, FMA
-opt-18 --load-pass-plugin=build/llvm/sincos_opt.so
-       -passes='sincos-opt'
-                                             # combine sin(X)+cos(X) → sincosf(X,&s,&c)
 llc-18 -O3 --fp-contract=fast                # instruction selection → riscv64 machine code (.o)
 ```
 
@@ -254,20 +243,22 @@ llc-18 -O3 --fp-contract=fast                # instruction selection → riscv64
 
 ## Key design decisions
 
-- **Hand-rolled SPIR-V emitter** — LLVM IR is translated directly to SPIR-V
-  bytecode by `emit_spirv_from_ir.h`, with no glslang/llvm-spirv intermediate.
-  Pinned to SPIR-V 1.0 for Vulkan 1.0 compatibility, which means the `Uniform`
-  storage class with the `BufferBlock` decoration is used for SSBOs rather than
-  the newer `StorageBuffer` storage class.
+- **SPIR-V through MLIR** — the `shader` dialect is lowered to MLIR's `spirv`
+  dialect and serialized, with no glslang/llvm-spirv intermediate. Targets
+  SPIR-V ≤ 1.3 for the Vulkan 1.1 hosts (`spirv-update-vce` picks the minimum,
+  e.g. 1.0 + `SPV_KHR_storage_buffer_storage_class` for SSBOs in the
+  `StorageBuffer` class).
 - **Two parallel rendering paths** — for most fragment-only animations geometry
   is synthesized from `gl_VertexID` (no VBOs, no descriptor sets); for the
   indexed-mesh demo real vertex buffers + index buffers are used, by which the
   full vertex input / per-vertex attribute path is exercised on both backends.
-- **Same shader source for GPU and CPU** — a single `mesh_vs.src` is compiled
-  for both backends by the mesh demo. The flipped Y NDC is handled by Vulkan via
-  a negative-height viewport, so the shader's `gl_Position.y` is unchanged.
-  A separate `terrain_vs_vk.src` is still kept for terrain because it pre-dates
-  the negative-viewport idiom.
+- **Same shader source for GPU and CPU** — `gl_Position` is written in the
+  language's OpenGL clip convention (y up, z in [-w, w]), which the RISC-V
+  rasterizer implements; the SPIR-V backend (`irgen_spirv_mlir`) converts it
+  to Vulkan's (y down, z in [0, w]) at the vertex shader's output, so
+  `mesh_vs.src` and `terrain_vs.src` are compiled unchanged for both backends
+  with an ordinary viewport. `gl_FragCoord` is not converted (Vulkan's origin
+  is upper-left, the rasterizer's lower-left).
 - **Push constants for scalar uniforms** — `uniform float uTime` is turned into
   a Vulkan push constant on the GPU side and a plain global on the RISC-V side;
   no descriptor sets are needed for simple uniforms.

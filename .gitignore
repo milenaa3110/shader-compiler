@@ -3,6 +3,8 @@
 /build/
 /build-debug/
 /build-fuzz/
+/build-mlir/
+/build-bpi/
 /result/
 __pycache__/
 /module.bc

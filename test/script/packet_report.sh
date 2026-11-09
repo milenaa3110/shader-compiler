@@ -34,7 +34,7 @@ GREEN="\033[0;32m"; RED="\033[0;31m"; YEL="\033[1;33m"; DIM="\033[2m"; RST="\033
 IRGEN="$BUILD_DIR/riscv/irgen_riscv"
 [ -x "$IRGEN" ] || { echo "no $IRGEN — build irgen_riscv first" >&2; exit 1; }
 
-OPT="$(command -v opt-18 || command -v opt-17 || command -v opt || true)"
+OPT="$(command -v "opt-${LLVM_VER:-22}" || command -v opt || true)"
 [ -n "$OPT" ] || { echo "opt not found" >&2; exit 1; }
 
 ANIM="$ROOT/test/shaders/animations"
@@ -71,7 +71,7 @@ for name in "${SHADERS[@]}"; do
     emitted=$((emitted+1))
 
     yaml="$TMP/$name.yaml"
-    "$OPT" -O3 --enable-unsafe-fp-math --fp-contract=fast \
+    "$OPT" -O3 --fp-contract=fast \
            -pass-remarks-output="$yaml" -pass-remarks-filter='loop-unroll' \
            -S "$ll" -o /dev/null 2>/dev/null
 
@@ -92,13 +92,17 @@ for name in "${SHADERS[@]}"; do
             o=""
             for (k in passed) o = o (o==""?"":", ") k
             if (o == "") { for (k in missed) o = o (o==""?"":", ") "missed:" k }
-            print (o==""?"no loops":o)
+            # Not the same as "has no loops": LoopUnroll stays silent when a
+            # loop is simply over the size threshold, which is every 64- and
+            # 80-iteration raymarch in this suite. Only a small constant trip
+            # count produces a FullyUnrolled remark.
+            print (o==""?"no unroll remark":o)
         }' "$yaml" 2>/dev/null)"
 
     case "$verdict" in
-        *FullyUnrolled*) col="$GREEN"; unrolled=$((unrolled+1)) ;;
-        "no loops")      col="$DIM" ;;
-        *)               col="$YEL" ;;
+        *FullyUnrolled*)    col="$GREEN"; unrolled=$((unrolled+1)) ;;
+        "no unroll remark") col="$DIM" ;;
+        *)                  col="$YEL" ;;
     esac
     printf '%-24s %b %b\n' "$name" "${GREEN}emitted${RST}               " "${col}${verdict}${RST}"
 done

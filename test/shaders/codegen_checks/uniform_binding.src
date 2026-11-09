@@ -16,3 +16,7 @@ fn void main() {
 
 # CHECK: @uTex ={{.*}}!shader.binding ![[MD:[0-9]+]]
 # CHECK: ![[MD]] = !{i32 5}
+
+# Same expectations on the MLIR path (irgen_riscv_mlir):
+# CHECK-MLIR: @uTex ={{.*}}!shader.binding ![[MD:[0-9]+]]
+# CHECK-MLIR: ![[MD]] = !{i32 5}

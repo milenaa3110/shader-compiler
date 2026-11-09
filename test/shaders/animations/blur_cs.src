@@ -1,5 +1,5 @@
 # blur_cs.src — 5-tap horizontal Gaussian blur (separable pass) on RGBA float image.
-# Compiled by irgen_spirv to build/spirv/blur.comp.spv.
+# Compiled by irgen_spirv_mlir to build/spirv/blur.comp.spv.
 #
 # binding 0 = input  vec4 buffer (W*H pixels, row-major)
 # binding 1 = output vec4 buffer

@@ -1,0 +1,22 @@
+# barrier_cs.src — the three GLSL barriers in a compute shader with an SSBO.
+#
+# Validation fixture only (gate 2: spirv-val on the SPIR-V path; the builder
+# and RISC-V generator tests also compile it): no shader that renders frames
+# uses a barrier, so without this the barrier lowering would never be
+# emitted. Expected SPIR-V: barrier() → OpControlBarrier(Workgroup,
+# Workgroup, AcquireRelease|WorkgroupMemory); memoryBarrier() /
+# groupMemoryBarrier() → OpMemoryBarrier at Device / Workgroup scope.
+
+layout(binding=0) uniform uint count;
+layout(std430, binding=0) buffer float data[];
+
+@entry @stage(compute) @workgroup_size(64, 1, 1)
+fn void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= count) return;
+    float v = data[i] * 2.0;
+    memoryBarrier();
+    groupMemoryBarrier();
+    barrier();
+    data[i] = v + 1.0;
+}

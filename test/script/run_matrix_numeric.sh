@@ -15,7 +15,7 @@ set -uo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT="$SCRIPT_DIR/../.."
 IRGEN="${IRGEN:-$ROOT/build/riscv/irgen_riscv}"
-CLANG="${CLANG:-clang-18}"
+CLANG="${CLANG:-clang-${LLVM_VER:-22}}"
 TMP="$(mktemp -d)"; trap 'rm -rf "$TMP"' EXIT
 
 GREEN="\033[0;32m"; RED="\033[0;31m"; YEL="\033[0;33m"; CYAN="\033[0;36m"; RST="\033[0m"

@@ -24,3 +24,9 @@ fn void main() {
 # CHECK-NOT: fmul <4 x i32>
 # CHECK-NOT: fmul <3 x i32>
 # CHECK: fmul <4 x float>
+
+# Same expectations on the MLIR path (irgen_riscv_mlir):
+# CHECK-MLIR-LABEL: define{{.*}}@vs_main
+# CHECK-MLIR-NOT: fmul <4 x i32>
+# CHECK-MLIR-NOT: fmul <3 x i32>
+# CHECK-MLIR: fmul <4 x float>

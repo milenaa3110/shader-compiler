@@ -1,5 +1,7 @@
 #!/usr/bin/env python3
-import argparse, pathlib, subprocess, re, json
+import argparse, os, pathlib, subprocess, re, json
+# Versioned LLVM tool names follow the LLVM the compiler was built with; 22 is the default.
+LLVM_VER = os.environ.get('LLVM_VER', '22')
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 BUILD = ROOT / 'build/bpi-f3-w8'
@@ -35,8 +37,8 @@ def main():
         if not re.search(r'^define .*@fs_packet\(',ir,re.M):
             rows.append({'name':name,'status':'not-packetizable'}); continue
         try:
-            run(['opt-18','-O3','--enable-unsafe-fp-math','--fp-contract=fast','-S',raw,'-o',opt])
-            run(['llc-18','-O3','--fp-contract=fast','-filetype=obj','-relocation-model=pic',
+            run([f'opt-{LLVM_VER}','-O3','--fp-contract=fast','-S',raw,'-o',opt])
+            run([f'llc-{LLVM_VER}','-O3','--fp-contract=fast','-filetype=obj','-relocation-model=pic',
                  '-mtriple=riscv64-unknown-linux-gnu','-mattr=+m,+a,+f,+d,+v',opt,'-o',obj])
             run(['scp','-q','-i',KEY,obj,f'{BOARD}:{REMOTE}/'])
             exe=f'{REMOTE}/bpi_{name}'

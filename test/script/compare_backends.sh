@@ -34,9 +34,9 @@ CSV=0
 # native objdump handles riscv; cross-hosting (x86) needs the cross objdump or
 # llvm-objdump — never plain `objdump`, which would be the wrong architecture.
 if [[ "$(uname -m)" == "riscv64" ]]; then
-    OBJDUMP="$(command -v objdump || command -v llvm-objdump-18 || command -v llvm-objdump)"
+    OBJDUMP="$(command -v objdump || command -v "llvm-objdump-${LLVM_VER:-22}" || command -v llvm-objdump)"
 else
-    OBJDUMP="$(command -v riscv64-linux-gnu-objdump || command -v llvm-objdump-18 || command -v llvm-objdump)"
+    OBJDUMP="$(command -v riscv64-linux-gnu-objdump || command -v "llvm-objdump-${LLVM_VER:-22}" || command -v llvm-objdump)"
 fi
 SIZE="$(command -v llvm-size || command -v size)"
 PY="$(command -v python3)"

@@ -535,11 +535,10 @@ int main(int argc, char** argv) {
     VkPipelineInputAssemblyStateCreateInfo iaState{VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO};
     iaState.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
 
-    // Negative-height viewport (VK 1.1 / VK_KHR_maintenance1) flips the Y axis
-    // at the viewport stage. This lets us share the VS source with the RISC-V
-    // software rasterizer (OpenGL-style NDC: y up) instead of negating
-    // gl_Position.y in the shader.
-    VkViewport viewport{0, (float)H, (float)W, -(float)H, 0.f, 1.f};
+    // Ordinary viewport: the SPIR-V backend already converts gl_Position from
+    // the language's OpenGL clip convention (shared with the RISC-V software
+    // rasterizer) to Vulkan's, so the VS source is the same for both.
+    VkViewport viewport{0, 0, (float)W, (float)H, 0.f, 1.f};
     VkRect2D scissor{{0,0},{(uint32_t)W,(uint32_t)H}};
     VkPipelineViewportStateCreateInfo vpState{VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO};
     vpState.viewportCount = 1; vpState.pViewports = &viewport;

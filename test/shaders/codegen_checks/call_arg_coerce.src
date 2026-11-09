@@ -18,3 +18,9 @@ fn void main() {
 # CHECK-LABEL: define{{.*}}@fs_main
 # CHECK: sitofp i32
 # CHECK: call float @half(float
+
+# MLIR path: half is inlined, so the property is the widening cast feeding the
+# multiply (sema inserted it at the argument; nothing else could produce it).
+# CHECK-MLIR-LABEL: define{{.*}}@fs_main
+# CHECK-MLIR: sitofp i32
+# CHECK-MLIR: fmul float

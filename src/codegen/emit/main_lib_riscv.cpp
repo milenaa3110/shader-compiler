@@ -13,6 +13,7 @@
 #include <llvm/IR/Verifier.h>
 #include <llvm/Support/FileSystem.h>
 #include <llvm/Support/raw_ostream.h>
+#include <llvm/TargetParser/Triple.h>
 #include <llvm/Transforms/Utils/ModuleUtils.h>
 #include <iostream>
 #include <iterator>
@@ -110,7 +111,7 @@ int main(int argc, char* argv[]) {
     }
 
     // Stamp RISC-V target triple + data layout
-    TheModule->setTargetTriple("riscv64-unknown-linux-gnu");
+    TheModule->setTargetTriple(llvm::Triple("riscv64-unknown-linux-gnu"));
     TheModule->setDataLayout("e-m:e-p:64:64-i64:64-i128:128-n32:64-S128");
 
     // Tag ALL non-declaration functions (including trampolines) with RVV attrs.

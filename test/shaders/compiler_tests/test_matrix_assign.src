@@ -20,3 +20,13 @@ fn vec4 shade(vec2 uv) {
 
     return vec4(a, b, c, d);
 }
+
+# Fragment entry point: makes the file a complete shader for both backends
+# (SPIR-V needs one) and keeps shade() observable.
+in vec2 vUV;
+out vec4 FragColor;
+
+@entry @stage(fragment)
+fn void main() {
+    FragColor = shade(vUV);
+}

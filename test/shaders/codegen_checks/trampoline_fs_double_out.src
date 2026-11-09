@@ -19,3 +19,9 @@ fn void main() {
 # CHECK: define{{.*}}@fs_invoke
 # the double output is written whole to the f64 region (no fptrunc):
 # CHECK: store double
+
+# Same expectations on the MLIR path (irgen_riscv_mlir):
+# CHECK-MLIR: @fs_output_floats = constant i32 4
+# CHECK-MLIR: @fs_output_doubles = constant i32 1
+# CHECK-MLIR: define{{.*}}@fs_invoke
+# CHECK-MLIR: store double

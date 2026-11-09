@@ -407,7 +407,7 @@ echo -e "     • with    +v  →  loop is vectorised; each iteration processes 
 echo -e "     • without +v  →  scalar FP only; one pixel per loop iteration"
 echo ""
 
-LLC="$(which llc-18 2>/dev/null || which llc-17 2>/dev/null || which llc 2>/dev/null || echo llc-18)"
+LLC="$(which "llc-${LLVM_VER}" 2>/dev/null || which llc 2>/dev/null || echo "llc-${LLVM_VER}")"
 RISCV_TRIPLE="riscv64-unknown-linux-gnu"
 
 # Extract one function's disassembly, skipping local .L* labels within it.

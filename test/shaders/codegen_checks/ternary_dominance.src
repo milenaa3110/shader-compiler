@@ -20,3 +20,6 @@ fn void main() {
 # CHECK: br label %ternary.merge
 # CHECK-LABEL: ternary.merge:
 # CHECK: phi float
+
+# MLIR path: the ternary folds to its widened int arm (a = 5 > 1).
+# CHECK-MLIR: store <4 x float> <float 5.000000e+00, float 0.000000e+00, float 0.000000e+00, float 1.000000e+00>

@@ -15,27 +15,33 @@ execution kept fixed.
 ## Prerequisites
 
 ```bash
-# Core build (always required): CMake 3.20+, C++20 compiler, LLVM 18 toolchain
-sudo apt install cmake build-essential llvm-18 clang-18
+# Core build (always required): CMake 3.20+, C++20 compiler, LLVM 22 toolchain
+# (apt.llvm.org repository, see readme.md "Dependencies" for the repo setup)
+sudo apt install cmake build-essential llvm-22-dev llvm-22-tools clang-22 \
+    libpolly-22-dev libmlir-22-dev mlir-22-tools
 
 # Libraries and tools required by the build and scripts
 sudo apt install libfmt-dev libvulkan-dev mesa-vulkan-drivers vulkan-tools \
-    spirv-headers spirv-tools python3
+    spirv-tools python3
 
 # Optional: MP4 output and Vulkan API validation
 sudo apt install ffmpeg vulkan-validationlayers
 
-sudo apt install lldb-18
+sudo apt install lldb-22
 
 # Cross-compiling RISC-V from an x86 host (QEMU) — not needed on RISC-V hardware
 sudo apt install gcc-riscv64-linux-gnu g++-riscv64-linux-gnu qemu-user-static
 ```
 
 Notes:
-- Vulkan + `spirv-headers` are checked at configure time even for non-GPU targets.
+- Vulkan is checked at configure time even for non-GPU targets.
   LavaPipe is supplied by `mesa-vulkan-drivers` so that Vulkan targets are run
   without a GPU; those measurements are labeled as CPU Vulkan, not hardware GPU time.
-- LLVM 17 is auto-detected as a fallback if `llvm-18` is absent.
+- With several LLVM majors installed, configure with
+  `-DLLVM_DIR=/usr/lib/llvm-22/lib/cmake/llvm`; all versioned tools follow that
+  major, and the scripts read it from `build/packet_width.env` (`LLVM_VER`,
+  default 22). Never mix majors: bitcode, the pass plugin and `opt`/`llc` must
+  come from one release.
 - On native RISC-V hardware (e.g. Banana Pi F3), the core packages and required
   libraries must be installed, but the cross-compiler/QEMU packages can be skipped.
   The native toolchain is used by the scripts; `.rv` binaries are run directly and
@@ -55,7 +61,7 @@ Notes:
 
 ```bash
 cmake -S . -B build                # one-time configure
-cmake --build build -j$(nproc)     # build all tools + sincos_opt.so
+cmake --build build -j$(nproc)     # build all tools
 cmake --build build --target clean # remove generated artifacts
 ```
 
@@ -91,12 +97,35 @@ The correctness gates (each is a CTest case; one can be run directly with its sc
 |------|--------|----------------|
 | `lexer_test` | `build/lexer_test` | Unit test of the buffer-backed lexer |
 | `sema_test` | `build/sema_test` | Type-system rules: result types + rejected constructs (no codegen) |
-| `ir_checks` | `test/script/run_ir_checks.sh` | FileCheck over emitted IR shape (needs FileCheck-18) |
+| `ir_checks` | `test/script/run_ir_checks.sh` | FileCheck over emitted IR shape (needs FileCheck-22) |
 | `reject_tests` | `test/script/run_reject_tests.sh` | Shaders that must fail with an exact diagnostic; a crash is a failure |
-| `matrix_numeric` | `test/script/run_matrix_numeric.sh` | Emitted IR is linked to a hand-computed C++ driver and column-major results are compared (needs clang-18) |
-| `sampler_numeric` | `test/script/run_sampler_numeric.sh` | Real per-face/slice/layer/texel data is bound and sampled values are checked on the RISC-V path (needs clang-18) |
+| `matrix_numeric` | `test/script/run_matrix_numeric.sh` | Emitted IR is linked to a hand-computed C++ driver and column-major results are compared (needs clang-22) |
+| `sampler_numeric` | `test/script/run_sampler_numeric.sh` | Real per-face/slice/layer/texel data is bound and sampled values are checked on the RISC-V path (needs clang-22) |
 | `packet_test` | `test/script/run_packet_test.sh` | `@fs_packet` is emitted and grepped for the width-agnostic vectorized IR shape (select/if-else/discard/loop) |
 | `packet_runtime` | `test/script/run_packet_runtime.sh` | A packet build is run under QEMU: VLEN banner smoke + build-width guard (marker≠runtime → loud abort) (needs cross-cc + QEMU) |
+| `mlir_smoke` | `test/script/run_mlir_smoke.sh` | MLIR build integration: a hand-built module exports through the to-llvm conversions (llvm-as) and the spirv serializer (spirv-val) |
+| `shader_dialect` | `test/script/run_mlir_dialect_tests.sh` | `test/mlir/*.mlir`: round-trip + FileCheck of every `shader` op, and `--verify-diagnostics` for the invalid cases |
+| `mlir_builder` | `test/script/run_mlir_builder_tests.sh` | Every accepted shader source → `irgen_mlir` → verified shader-dialect module that re-parses through `shader-opt` |
+| `mlir_riscv` | `test/script/run_mlir_riscv_tests.sh` | The same sources → `irgen_riscv_mlir` → llvm-as-clean LLVM IR with the runtime's entry symbol |
+| `matrix_numeric_mlir`, `sampler_numeric_mlir`, `packet_test_mlir`, `ir_checks_mlir` | as above, with `IRGEN=build/riscv/irgen_riscv_mlir` (`CHECK-MLIR` prefix for ir_checks) | The executable and IR-shape gates on the MLIR generator |
+
+### The MLIR generator (MLIR_PLAN.md)
+
+`irgen_riscv_mlir` is a drop-in replacement for `irgen_riscv` (same CLI, same
+ABI). The CMake cache entry `SHADER_RISCV_IRGEN` picks which one the RISC-V
+shader targets use; a second build tree keeps both available:
+
+```bash
+cmake -S . -B build-mlir -DSHADER_RISCV_IRGEN=irgen_riscv_mlir
+cmake --build build-mlir -j$(nproc)
+(cd build-mlir && ctest -R "packet_runtime|texlayer_rv|compare_backends|mlir")
+# first frames of every animation, both generators, scalar and packet, within 1 LSB:
+bash test/script/compare_generators.sh --frames 3
+```
+
+`irgen_mlir` prints the shader-dialect module, `shader-opt` is `mlir-opt` with
+the dialect and the `convert-shader-to-llvm` pass, and `IRGEN_MLIR_DUMP=1`
+makes `irgen_riscv_mlir` print the module before and after lowering.
 | `packet_benchmark_harness` | `test/script/test_packet_benchmark.py` | Captured-fragment replay, packet tails, numerical/failure reporting, and fallback |
 | `benchmark_modes` | `test/script/test_benchmark_modes.py` | No-video options, scalar/packet overrides, timestamp reset/wrap/availability, metric parsing, repeat order, and fallback reporting |
 | `texlayer_rv` | `test/rv_host/rv_host_texlayer.cpp` | A cube/3D/array/2D + image2D shader is rendered under QEMU, bound via `bind_texture_layered`/`bind_texture`/`bind_image`; the pixel + image round-trip is checked (needs cross-cc + QEMU) |

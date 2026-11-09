@@ -10,9 +10,12 @@
 #include <cstdio>
 #include <cstring>
 #include <cstdint>
+#include <chrono>
 #ifdef _OPENMP
 #include <omp.h>
 #endif
+
+PipelinePhaseTimes pipeline_last_phases;
 
 // Global texture / storage-image slots accessed by always_inline shader routines
 TexSlot g_tex[8] = {};
@@ -33,6 +36,14 @@ unsigned get_vlen_bits() {
 void bind_texture(int slot, const float* data, int width, int height) {
     if (slot >= 0 && slot <= 7) {
         g_tex[slot] = {data, width, height, 1};
+    }
+}
+
+// Bind a 2D RGBA8 UNORM texture (4 bytes per texel, value = byte / 255), the
+// GPU's VK_FORMAT_R8G8B8A8_UNORM layout: a quarter of the RGBA32F footprint.
+void bind_texture_rgba8(int slot, const unsigned char* data, int width, int height) {
+    if (slot >= 0 && slot <= 7) {
+        g_tex[slot] = {reinterpret_cast<const float*>(data), width, height, 1, TEX_RGBA8};
     }
 }
 
@@ -69,6 +80,15 @@ static constexpr int PACKET_W     = SHADER_PACKET_WIDTH;
 
 extern "C" __attribute__((weak)) void fs_packet(const float* vary_soa, const float* frag_soa, float* out_soa, int* live_out);
 extern "C" __attribute__((weak)) void vs_packet(const float* in_soa, int vid_base, int iid, float* out_soa);
+
+// Defined (= 1) only by a fragment shader that uses `discard` (see
+// emit_trampolines.h): fs_invoke then writes the live flag (1.f / 0.f) into
+// flat_out[fs_output_floats], and fs_packet's live_out already carries it.
+// For such a shader depth and colour are written only for live fragments,
+// after shading (late depth write), so a discarded fragment neither shows
+// nor hides what is behind it. Without discard the symbol stays undefined
+// (weak, address 0) and the early depth write below is unchanged.
+extern "C" __attribute__((weak)) const int fs_has_discard;
 
 // Build-width marker emitted into the compiled shader (.rv) by irgen_riscv. A
 // STRONG reference so the linker pulls in the shader's linkonce_odr definition
@@ -114,6 +134,11 @@ void report_vector_config() {
 }
 
 void render_pipeline(const PipelineDesc& desc, unsigned char* rgb_out) {
+    using clk = std::chrono::steady_clock;
+    const auto ms = [](clk::time_point a, clk::time_point b) {
+        return std::chrono::duration<double, std::milli>(b - a).count();
+    };
+    const auto t_start = clk::now();
     const int W = desc.width;
     const int H = desc.height;
     const int NV = desc.vert_count;
@@ -143,9 +168,14 @@ void render_pipeline(const PipelineDesc& desc, unsigned char* rgb_out) {
     const bool indexed   = (desc.indices != nullptr);
     const int triCount   = indexed ? (desc.index_count / 3) : (NV / 3);
     const int firstIndex = indexed ? desc.first_index : 0;
+    const CullMode cull  = desc.cull;
 
-    // Vertex Shader Execution Pass
-    std::vector<float> vsout(vtot * NV);
+    // Vertex Shader Execution Pass. The post-VS buffer persists across calls
+    // like zbuf (and like a GPU driver's buffers): every slot is rewritten
+    // below, and allocating and freeing it per frame cost grid1024 ~55 ms of
+    // unmapping after the last phase plus page faults inside `vertex`.
+    static std::vector<float> vsout;
+    vsout.resize((size_t)vtot * NV);
     const bool vsPacketMode = (vs_packet != nullptr) && (std::getenv("SHADER_PACKET") != nullptr);
     if (vsPacketMode) check_packet_width();
 
@@ -175,6 +205,8 @@ void render_pipeline(const PipelineDesc& desc, unsigned char* rgb_out) {
         }
     }
 
+    const auto t_vertex = clk::now();
+
     // Persistent Scratch Depth Buffer setup
     static std::vector<float> zbuf;
     if (desc.clear) {
@@ -183,6 +215,7 @@ void render_pipeline(const PipelineDesc& desc, unsigned char* rgb_out) {
     } else if ((int)zbuf.size() != W * H) {
         zbuf.assign(W * H, 1.f);
     }
+    const auto t_clear = clk::now();
 
     // Tile-Based Binning Configuration
     constexpr int TILE = 32;
@@ -261,8 +294,21 @@ void render_pipeline(const PipelineDesc& desc, unsigned char* rgb_out) {
             float ssMaxY = std::max({sy0, sy1, sy2});
             if (ssMaxX < 0.f || ssMinX >= (float)W || ssMaxY < 0.f || ssMinY >= (float)H) continue;
 
+            // Face culling is pipeline state chosen by the host (desc.cull),
+            // as in Vulkan: a positive area is counter-clockwise in the
+            // framebuffer, i.e. a front face. A kept back face is set up with
+            // vertices 1 and 2 swapped, which is the same triangle with
+            // positive area, so the rasterizer below needs no other change.
+            // Degenerate triangles are always dropped.
             float triArea = edgeFunc(sx0, sy0, sx1, sy1, sx2, sy2);
-            if (triArea < 1e-6f) continue; // Back-face and degenerate cull
+            if (std::fabs(triArea) < 1e-6f) continue;
+            const bool frontFacing = triArea > 0.f;
+            if ((cull == CullMode::Back && !frontFacing) || (cull == CullMode::Front && frontFacing)) continue;
+            if (!frontFacing) {
+                std::swap(sx1, sx2); std::swap(sy1, sy2);
+                std::swap(iw1, iw2); std::swap(nz1, nz2); std::swap(i1, i2);
+                triArea = -triArea;
+            }
 
             int minX = std::max(0,   (int)std::floor(ssMinX));
             int maxX = std::min(W-1, (int)std::ceil (ssMaxX));
@@ -304,6 +350,8 @@ void render_pipeline(const PipelineDesc& desc, unsigned char* rgb_out) {
     const bool packetMode = (fs_packet != nullptr) && (std::getenv("SHADER_PACKET") != nullptr);
 #endif
     if (packetMode) check_packet_width();
+    const bool lateDepth = &fs_has_discard != nullptr;
+    const auto t_setup = clk::now();
 
     #pragma omp parallel
     {
@@ -339,6 +387,15 @@ void render_pipeline(const PipelineDesc& desc, unsigned char* rgb_out) {
             fs_packet(b_vary, b_frag, osoa, live);
             for (int l = 0; l < bn; ++l) {
                 if (!live[l]) continue;
+                if (lateDepth) {
+                    // Depth was only tested when the fragment was queued; the
+                    // same pixel can be queued twice in one batch, so test
+                    // again in queue order before writing.
+                    const int p = b_pidx[l];
+                    const float z = b_frag[2 * PACKET_W + l];
+                    if (z >= zbuf[p]) continue;
+                    zbuf[p] = z;
+                }
                 writePixel(b_pidx[l], osoa[0 * PACKET_W + l], osoa[1 * PACKET_W + l], osoa[2 * PACKET_W + l]);
             }
             bn = 0;
@@ -395,7 +452,7 @@ void render_pipeline(const PipelineDesc& desc, unsigned char* rgb_out) {
 
                             int pidx = py * W + px;
                             if (z >= zbuf[pidx]) continue;
-                            zbuf[pidx] = z;
+                            if (!lateDepth) zbuf[pidx] = z;
 
                             if (packetMode) {
                                 b_pidx[bn] = pidx;
@@ -409,6 +466,10 @@ void render_pipeline(const PipelineDesc& desc, unsigned char* rgb_out) {
                                 for (int k = 0; k < nvar; ++k) t_interp[k] = (b0*v0w[k] + b1*v1w[k] + b2*v2w[k]) * inv_iz;
                                 t_fragcoord[0] = px + 0.5f; t_fragcoord[1] = (float)H - pcy; t_fragcoord[2] = z; t_fragcoord[3] = iz;
                                 fs_invoke(t_fragcoord, t_interp, t_fsout, t_fsout_d);
+                                if (lateDepth) {
+                                    if (t_fsout[fs_output_floats] == 0.f) continue;  // discarded
+                                    zbuf[pidx] = z;
+                                }
                                 writePixel(pidx, t_fsout[0], t_fsout[1], t_fsout[2]);
                             }
                         }
@@ -418,4 +479,7 @@ void render_pipeline(const PipelineDesc& desc, unsigned char* rgb_out) {
             if (packetMode) flush();
         }
     }
+    const auto t_raster = clk::now();
+    pipeline_last_phases = {ms(t_start, t_vertex), ms(t_vertex, t_clear),
+                            ms(t_clear, t_setup), ms(t_setup, t_raster)};
 }

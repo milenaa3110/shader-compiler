@@ -71,6 +71,9 @@ class PacketEmitter {
     Value* mask_ = nullptr;       // Structural mask (<W x i1>)
     Value* entryMask_ = nullptr;  // Identity mask (all-true)
     Value* live_ = nullptr;       // Liveness mask modified by discard
+    // live_ carried through memory across a loop whose body contains a
+    // discard (see emitLoop); null outside such a loop.
+    AllocaInst* liveSlot_ = nullptr;
     Value* liveSoa_ = nullptr;    // Pointer to live_out mask
 
     // Active tracking masks for loops to handle divergent break/continue
@@ -485,6 +488,21 @@ inline PacketValue PacketEmitter::emitVariable(VariableExprAST* v) {
             }
             if (nc == 1) {
                 pv.comps.push_back(splat(loaded));
+            } else if (t->isMatrix()) {
+                // A matrix global is %glsl.matCxR = { [C x <R x float>] }, not a
+                // vector: peel the wrapper and the column array with
+                // extractvalue, then read each column's lanes. The flat slot
+                // order is column-major, comps[col*rows + row] (see compCount).
+                // extractelement straight off the struct is ill-typed IR; LLVM
+                // 18 happened to tolerate it, LLVM 22 crashes in the builder.
+                unsigned rows = t->matrixRows(), cols = t->matrixCols();
+                Value* colArr = Builder->CreateExtractValue(loaded, 0, "umat.cols");
+                for (unsigned c = 0; c < cols; ++c) {
+                    Value* col = Builder->CreateExtractValue(colArr, c, "umat.col");
+                    for (unsigned r = 0; r < rows; ++r)
+                        pv.comps.push_back(
+                            splat(Builder->CreateExtractElement(col, Builder->getInt32(r))));
+                }
             } else {
                 for (unsigned c = 0; c < nc; ++c)
                     pv.comps.push_back(
@@ -509,8 +527,11 @@ inline PacketValue PacketEmitter::emitUnary(UnaryExprAST* u) {
     }
     PacketValue r;
     r.ty = o.ty;
+    // `-x` on an int lane (e.g. `int dy = -1;`) is an integer negate; fneg on
+    // an integer vector is ill-typed IR that the module verifier rejects.
     for (Value* c : o.comps)
-        r.comps.push_back(Builder->CreateFNeg(c, "vneg"));
+        r.comps.push_back(c->getType()->isFPOrFPVectorTy() ? Builder->CreateFNeg(c, "vneg")
+                                                           : Builder->CreateNeg(c, "vneg"));
     return r;
 }
 
@@ -1036,6 +1057,25 @@ inline PacketValue PacketEmitter::emitBuiltin(CallExprAST* c) {
         }
         return r;
     }
+    // fma(a, b, c): llvm.fma per component, as the scalar path emits it, so a
+    // shader's explicit FMAs stay fused (RVV vfmadd) in packet mode too.
+    if (F == "fma" && a.size() == 3) {
+        unsigned n = std::max({a[0].comps.size(), a[1].comps.size(), a[2].comps.size()});
+        bcast(a[0], n);
+        bcast(a[1], n);
+        bcast(a[2], n);
+        if (a[0].comps.size() != n || a[1].comps.size() != n || a[2].comps.size() != n) {
+            bail();
+            return {};
+        }
+        PacketValue r;
+        r.ty = c->getType();
+        for (unsigned i = 0; i < n; ++i)
+            r.comps.push_back(Builder->CreateIntrinsic(Intrinsic::fma, {a[0].comps[i]->getType()},
+                                                       {a[0].comps[i], a[1].comps[i], a[2].comps[i]},
+                                                       nullptr, "fma"));
+        return r;
+    }
     if (F == "mix" && a.size() == 3) {
         unsigned n = std::max(a[0].comps.size(), a[1].comps.size());
         bcast(a[0], n);
@@ -1165,6 +1205,28 @@ inline PacketValue PacketEmitter::emitTexture(CallExprAST* c) {
                 slot = (int)llvm::mdconst::extract<llvm::ConstantInt>(
                            md->getOperand(0))->getSExtValue();
     Value* slotV = Builder->getInt32(slot);
+
+    // 2D: one call to vec_math's __vtex2d_sample for all lanes (vector
+    // filter, one gather per neighbour and channel). Pointers rather than
+    // vectors cross the call for the ABI reason given at `veclib`.
+    if (uv.comps.size() == 2) {
+        Type* vt = vty(f32_);
+        FunctionType* ft = FunctionType::get(voidTy, { i32_, ptrTy, ptrTy, ptrTy }, false);
+        FunctionCallee vfn = TheModule->getOrInsertFunction("__vtex2d_sample", ft);
+        AllocaInst* u = allocaEntry(vt, "vtex.u");
+        AllocaInst* v = allocaEntry(vt, "vtex.v");
+        AllocaInst* out = allocaEntry(ArrayType::get(vt, 4), "vtex.out");
+        Builder->CreateStore(uv.comps[0], u);
+        Builder->CreateStore(uv.comps[1], v);
+        Builder->CreateCall(vfn, { slotV, u, v, out });
+        PacketValue r;
+        r.ty = c->getType();
+        for (unsigned k = 0; k < 4; ++k)
+            r.comps.push_back(Builder->CreateLoad(
+                vt, Builder->CreateConstInBoundsGEP2_32(ArrayType::get(vt, 4), out, 0, k), "vtex.c"));
+        return r;
+    }
+
     auto* vec4Ty = FixedVectorType::get(f32_, 4);
     AllocaInst* tmp = allocaEntry(vec4Ty, "tex.lane");
     Value* nullSampler = ConstantPointerNull::get(ptrTy);
@@ -1448,6 +1510,7 @@ inline void PacketEmitter::emitUniformLoop(ExprAST* cond, ExprAST* body, ExprAST
     Builder->CreateBr(hdr);
 
     Builder->SetInsertPoint(hdr);
+    if (liveSlot_) live_ = Builder->CreateLoad(vty(i1_), liveSlot_, "live.hdr");
     PacketValue c = emit(cond);
     if (bailed_ || !c.valid() || c.comps.size() != 1) {
         bail();
@@ -1462,14 +1525,33 @@ inline void PacketEmitter::emitUniformLoop(ExprAST* cond, ExprAST* body, ExprAST
     Builder->SetInsertPoint(bodyBB);
     emitStmt(body);
     if (incr) emitStmt(incr);
-    if (!Builder->GetInsertBlock()->getTerminator()) Builder->CreateBr(hdr);
+    if (!Builder->GetInsertBlock()->getTerminator()) {
+        if (liveSlot_) Builder->CreateStore(live_, liveSlot_);
+        Builder->CreateBr(hdr);
+    }
 
     Builder->SetInsertPoint(exitBB);
+    if (liveSlot_) live_ = Builder->CreateLoad(vty(i1_), liveSlot_, "live.exit");
 }
 
 inline void PacketEmitter::emitLoop(const ExprAST* node, ExprAST* cond, ExprAST* body,
                                     ExprAST* incr) {
     if (bailed_) return;
+    // live_ is a plain SSA value (see containsDiscard). A discard in the body
+    // would redefine it inside the loop, where that definition dominates
+    // neither the next iteration's header nor the exit — invalid IR. For such
+    // a loop live_ goes through an alloca: stored before the loop and at the
+    // back edge, reloaded in the header and at the exit. Loops without a
+    // discard are emitted exactly as before.
+    AllocaInst* savedLiveSlot = liveSlot_;
+    if (containsDiscard(body)) {
+        liveSlot_ = allocaEntry(vty(i1_), "live.loop");
+        Builder->CreateStore(live_, liveSlot_);
+    }
+    struct RestoreLiveSlot {
+        AllocaInst*& slot; AllocaInst* saved;
+        ~RestoreLiveSlot() { slot = saved; }
+    } restoreLiveSlot{liveSlot_, savedLiveSlot};
     if (uniformLoops_.count(node)) {
         emitUniformLoop(cond, body, incr);
         return;
@@ -1489,6 +1571,7 @@ inline void PacketEmitter::emitLoop(const ExprAST* node, ExprAST* cond, ExprAST*
     Builder->CreateBr(hdr);
 
     Builder->SetInsertPoint(hdr);
+    if (liveSlot_) live_ = Builder->CreateLoad(vty(i1_), liveSlot_, "live.hdr");
     Value* active = Builder->CreateLoad(vty(i1_), la, "active");
     mask_ = active;
     em_ = nullptr;
@@ -1514,9 +1597,13 @@ inline void PacketEmitter::emitLoop(const ExprAST* node, ExprAST* cond, ExprAST*
         emitStmt(incr);
         em_ = em;
     }
-    if (!Builder->GetInsertBlock()->getTerminator()) Builder->CreateBr(hdr);
+    if (!Builder->GetInsertBlock()->getTerminator()) {
+        if (liveSlot_) Builder->CreateStore(live_, liveSlot_);
+        Builder->CreateBr(hdr);
+    }
 
     Builder->SetInsertPoint(exitBB);
+    if (liveSlot_) live_ = Builder->CreateLoad(vty(i1_), liveSlot_, "live.exit");
     la_ = savedLa;
     em_ = savedEm;
     mask_ = enterMask;

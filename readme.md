@@ -21,8 +21,8 @@ The primary goal is that GPU and CPU execution of the same shader logic is compa
 │   ├── codegen/        IR generation back-end
 │   │   ├── codegen_state/  Codegen context and symbol table
 │   │   ├── helpers/        call_helpers, assignment_helpers, utils
-│   │   └── emit/           irgen_riscv / irgen_spirv entry points + SPIR-V/trampoline emitters
-│   ├── passes/         sincos_opt.cpp — LLVM pass plugin
+│   │   └── emit/           irgen_riscv entry point, trampoline + packet emitters
+│   ├── mlir/           shader dialect, AST → MLIR builder, lowerings to LLVM and SPIR-V
 │   ├── runtime/        Software rasterizer (pipeline_runtime.cpp/h, pipeline_abi.h, tex_inline)
 │   └── common/         error_utils helpers
 ├── test/
@@ -48,8 +48,8 @@ The primary goal is that GPU and CPU execution of the same shader logic is compa
 │       └── compiler_tests/  Compiler unit test shaders
 └── build/
     ├── riscv/          irgen_riscv binary, .ll / .o / .rv intermediates
-    ├── spirv/          irgen_spirv binary, Vulkan hosts, .spv bytecode
-    └── llvm/           sincos_opt.so, compiler object files
+    ├── spirv/          irgen_spirv_mlir binary, Vulkan hosts, .spv bytecode
+    └── llvm/           tex_inline.bc, vec_math.bc, compiler object files
 ```
 
 ---
@@ -57,8 +57,11 @@ The primary goal is that GPU and CPU execution of the same shader logic is compa
 ## Dependencies
 
 ```bash
-# LLVM 18
-sudo apt install llvm-18 clang-18
+# LLVM 22 + MLIR from apt.llvm.org (Ubuntu 24.04; 26.04 ships the same major)
+wget -qO- https://apt.llvm.org/llvm-snapshot.gpg.key | sudo tee /etc/apt/trusted.gpg.d/apt.llvm.org.asc >/dev/null
+echo "deb http://apt.llvm.org/noble/ llvm-toolchain-noble-22 main" | sudo tee /etc/apt/sources.list.d/llvm-22.list
+sudo apt update
+sudo apt install llvm-22-dev llvm-22-tools clang-22 libpolly-22-dev libmlir-22-dev mlir-22-tools
 
 # RISC-V cross-compiler and QEMU user-mode emulation
 sudo apt install gcc-riscv64-linux-gnu g++-riscv64-linux-gnu qemu-user-static
@@ -80,12 +83,12 @@ CMake is used by the project. `build/` is populated by a one-time configure, aft
 # First-time configure with optimization enabled
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
 
-# Build everything: build/{riscv/irgen_riscv, spirv/irgen_spirv,
-#                          spirv/spirv_vulkan_*, llvm/sincos_opt.so}
+# Build everything: build/{riscv/irgen_riscv, spirv/irgen_spirv_mlir,
+#                          spirv/spirv_vulkan_*}
 cmake --build build -j$(nproc)
 
 # Or a single CMake target — names match the file basenames
-cmake --build build --target irgen_spirv
+cmake --build build --target irgen_spirv_mlir
 cmake --build build --target mandelbrot.frag.spv
 cmake --build build --target mandelbrot.rv
 cmake --build build --target all-vk           # compile every Vulkan animation
@@ -95,7 +98,7 @@ cmake --build build --target benchmark-fragment
 rm -rf build result
 ```
 
-LLVM 18 (or 17), libfmt, Vulkan, spirv-headers, the RISC-V cross compiler (`riscv64-linux-gnu-g++`), and `qemu-riscv64-static` are discovered during configuration. Each is auto-detected — only LLVM, fmt, Vulkan, and spirv-headers are strictly required.
+LLVM 22 with MLIR 22, libfmt, Vulkan, the RISC-V cross compiler (`riscv64-linux-gnu-g++`), and `qemu-riscv64-static` are discovered during configuration. Each is auto-detected — only LLVM (with MLIR), fmt and Vulkan are strictly required. If several LLVM majors are installed, point CMake at the one to use (`-DLLVM_DIR=/usr/lib/llvm-22/lib/cmake/llvm`); every tool (opt, llc, llvm-link, clang++, FileCheck) is then taken from that same major, and the major is recorded in `build/packet_width.env` as `LLVM_VER` for the scripts.
 
 ---
 
@@ -104,7 +107,7 @@ LLVM 18 (or 17), libfmt, Vulkan, spirv-headers, the RISC-V cross compiler (`risc
 ```
 shader_fs.src
   │
-  ├─ irgen_riscv → vs.ll + fs.ll → llvm-link → opt -O3 → sincos_opt.so → llc → .o
+  ├─ irgen_riscv → vs.ll + fs.ll → llvm-link → opt -O3 → llc → .o
   │                                                                              │
   │                                             rv_host_fragment.cpp + pipeline_runtime.cpp
   │                                                                              │
@@ -112,12 +115,12 @@ shader_fs.src
   │                                                                              │
   │                                                      QEMU + OpenMP → frames → MP4
   │
-  └─ irgen_spirv → LLVM IR → emit_spirv_from_ir → .spv (binary, hand-rolled emitter)
+  └─ irgen_spirv_mlir → shader dialect (MLIR) → spirv dialect → .spv
                                                     │
                               vk_host_fragment + Vulkan API (LavaPipe) → frames → MP4
 ```
 
-`sin(x) + cos(x)` pairs are fused by the sincos pass into a single `sincosf(x, &s, &c)` call after duplicate arguments have been unified by `opt -O3` via GVN.
+`sin(x)` and `cos(x)` on the same argument stay two calls (`sinf`, `cosf`) on the scalar path; an earlier custom pass (`sincos_opt`) fused such pairs into one `sincosf(x, &s, &c)` call, but measured no benefit on any test and was removed.
 
 ---
 
@@ -195,47 +198,38 @@ struct Vec3Uniform { float x, y, z, _pad; };
 ./build/riscv/irgen_riscv < shader_fs.src          # → module.ll
 
 # 2. Link vertex + fragment modules
-llvm-link-18 vs.ll fs.ll -S -o combined.ll
+llvm-link-22 vs.ll fs.ll -S -o combined.ll
 
 # 3. Optimise
-opt-18 -O3 --enable-unsafe-fp-math --fp-contract=fast -S combined.ll -o opt.ll
+opt-22 -O3 --fp-contract=fast -S combined.ll -o opt.ll
 
-# 4. sincos pass
-opt-18 --load-pass-plugin=build/llvm/sincos_opt.so \
-       -passes='sincos-opt' -S opt.ll -o final.ll
+# 4. Compile to RISC-V object
+llc-22 -O3 --fp-contract=fast -filetype=obj \
+       -mtriple=riscv64-unknown-linux-gnu -mattr=+m,+a,+f,+d,+v opt.ll -o shader.o
 
-# 5. Compile to RISC-V object
-llc-18 -O3 --fp-contract=fast -filetype=obj \
-       -mtriple=riscv64-unknown-linux-gnu -mattr=+m,+a,+f,+d,+v final.ll -o shader.o
-
-# 6. Link with host + rasterizer
+# 5. Link with host + rasterizer
 riscv64-linux-gnu-g++ -O3 -static -fopenmp -Isrc/runtime \
     -DANIM_NAME='"mandelbrot"' -DNFRAMES=60 \
     test/rv_host/rv_host_fragment.cpp src/runtime/pipeline_runtime.cpp \
     shader.o -o mandelbrot.rv
 
-# 7. Run under QEMU
+# 6. Run under QEMU
 OMP_NUM_THREADS=$(nproc) qemu-riscv64-static -L /usr/riscv64-linux-gnu ./mandelbrot.rv
 ```
 
 ### SPIR-V path
 
-The SPIR-V path is a single C++ translation unit ([emit_spirv_from_ir.h](src/codegen/emit/emit_spirv_from_ir.h)) in which the LLVM IR is walked and SPIR-V opcodes are written directly using the Khronos `spirv-headers`. No glslang, no `llvm-spirv`, no LLVM SPIR-V backend target — just a hand-rolled module-walker (~750 lines), in which the following are mapped:
+The SPIR-V path goes through MLIR: the AST is built into the `shader` dialect (the same IR the RISC-V path starts from), lowered by `convert-shader-to-spirv` (`src/mlir/ShaderToSPIRV.cpp`) together with MLIR's standard arith/math/scf/vector/func → spirv conversions, and serialized by MLIR's SPIR-V serializer. No glslang and no hand-written SPIR-V emitter (the earlier LLVM IR → SPIR-V walker was removed). The lowering:
 
-- `fadd/fsub/fmul/fdiv` → `OpFAdd / OpFSub / OpFMul / OpFDiv`
-- `fcmp/icmp/select` → `OpFOrd* / OpS* / OpSelect`
-- `extractelement / insertelement` → `OpComposite{Extract,Insert}`
-- `alloca` → `OpVariable` in `Function` storage class (hoisted to entry block)
-- `load / store` → `OpLoad / OpStore`
-- LLVM intrinsics (`llvm.sin`, `llvm.cos`, `llvm.sqrt`, …) → `OpExtInst GLSL.std.450 Sin/Cos/Sqrt/…`
-- `br i1` → `OpBranchConditional` preceded by `OpSelectionMerge` or `OpLoopMerge` (recovered from block-name patterns: `for.cond`, `then`/`ifend`, `logical.rhs`/`logical.merge`)
-- External float globals → packed into a `Block`-decorated struct in `PushConstant` storage; loads rewritten to `OpAccessChain + OpLoad`
-- Function args (`gl_FragCoord`, `vUV`, …) → `Input` `OpVariable`s with `BuiltIn` / `Location` decorations
-- The `_out` trampoline pointer chain codegen'd by `ast.cpp` for the RISC-V ABI is detected and elided
+- keeps structured control flow (`scf` → `spirv.mlir.selection` / `spirv.mlir.loop`), so no CFG recovery is needed;
+- maps GLSL builtins to `GLSL.std.450` (`OpExtInst`) where MLIR 22 has them and expands the rest (step, smoothstep, refract, faceforward, matrix inverse and determinant);
+- puts scalar/vector/matrix uniforms in one `PushConstant` `Block`, samplers and images in `UniformConstant` at set 0, SSBOs in `StorageBuffer`;
+- converts `gl_Position` from the language's OpenGL clip convention to Vulkan's, so one vertex source serves both backends;
+- lowers `discard` to a flag and a single `OpKill` before the entry point's return.
 
 ```bash
 # 1. Compile shader → .spv (no glslang involved)
-./build/spirv/irgen_spirv shader.frag.spv < shader_fs.src
+./build/spirv/irgen_spirv_mlir shader.frag.spv < shader_fs.src
 
 # 2. Validate (optional)
 spirv-val shader.frag.spv

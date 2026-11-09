@@ -11,24 +11,59 @@
 
 #include <cmath>
 
+// The two texels a linear filter blends along one axis of n texels, and the
+// weight of the second, as Vulkan defines VK_FILTER_LINEAR: texel centres sit
+// at (i + 0.5) / n, so the sample point in texel space is u * n - 0.5. With
+// `repeat` (VK_SAMPLER_ADDRESS_MODE_REPEAT, what every Vulkan host here uses)
+// the neighbours wrap around the edge; otherwise they clamp to it
+// (CLAMP_TO_EDGE, which Vulkan applies to cube faces whatever the sampler).
+static inline void lin_axis(float u, int n, bool repeat, int& i0, int& i1, float& t) {
+    if (repeat) u -= std::floor(u);
+    float x = u * n - 0.5f;
+    float f = std::floor(x);
+    t = x - f;
+    i0 = (int)f;
+    i1 = i0 + 1;
+    if (repeat) {
+        if (i0 < 0) i0 += n;          // x in [-0.5, n - 0.5): i0 >= -1, i1 <= n
+        if (i1 >= n) i1 -= n;
+    } else {
+        if (i0 < 0) i0 = 0; else if (i0 > n - 1) i0 = n - 1;
+        if (i1 < 0) i1 = 0; else if (i1 > n - 1) i1 = n - 1;
+    }
+}
+
 // Bilinear fetch within slice `slice` of a sampled slot. Slices are contiguous
 // w*h*4-float planes (cube face / array layer / volume slice).
-static inline void tex_slice(int slot, int slice, float u, float v, float* out) {
+static inline void tex_slice(int slot, int slice, float u, float v, float* out, bool repeat = true) {
     const TexSlot& t = g_tex[(unsigned)slot > 7u ? 0 : slot];
     if (!t.data) { out[0] = out[1] = out[2] = out[3] = 0.f; return; }
     if (slice < 0) slice = 0;
     if (slice > t.depth - 1) slice = t.depth - 1;
 
-    u -= std::floor(u);
-    v -= std::floor(v);
-    float fx = u * (t.w - 1), fy = v * (t.h - 1);
-    int x0 = (int)fx, y0 = (int)fy;
-    int x1 = x0 + 1; if (x1 > t.w - 1) x1 = t.w - 1;
-    int y1 = y0 + 1; if (y1 > t.h - 1) y1 = t.h - 1;
-    float tx = fx - x0, ty = fy - y0;
+    int x0, x1, y0, y1;
+    float tx, ty;
+    lin_axis(u, t.w, repeat, x0, x1, tx);
+    lin_axis(v, t.h, repeat, y0, y1, ty);
     float w00 = (1.f - tx) * (1.f - ty), w10 = tx * (1.f - ty);
     float w01 = (1.f - tx) * ty,         w11 = tx * ty;
 
+    if (t.format == TEX_RGBA8) {
+        // One 32-bit word per texel; the bytes are blended, then scaled by
+        // 1/255 once (UNORM). vec_math's __vtex2d_sample does the same, so
+        // scalar and packet agree; against byte/255 floats the result differs
+        // only in the last bits.
+        const unsigned char* base =
+            reinterpret_cast<const unsigned char*>(t.data) + (long)slice * t.w * t.h * 4;
+        const unsigned char* p00 = base + (y0 * t.w + x0) * 4;
+        const unsigned char* p10 = base + (y0 * t.w + x1) * 4;
+        const unsigned char* p01 = base + (y1 * t.w + x0) * 4;
+        const unsigned char* p11 = base + (y1 * t.w + x1) * 4;
+        for (int c = 0; c < 4; ++c)
+            out[c] = ((float)p00[c]*w00 + (float)p10[c]*w10 + (float)p01[c]*w01 + (float)p11[c]*w11)
+                     * (1.f / 255.f);
+        return;
+    }
     const float* base = t.data + (long)slice * t.w * t.h * 4;
     const float* p00 = base + (y0 * t.w + x0) * 4;
     const float* p10 = base + (y0 * t.w + x1) * 4;
@@ -71,7 +106,7 @@ void __texcube_sample(void* /*sampler*/, int slot, float x, float y, float z,
         ma = az; if (z > 0.f) { face = 4; s =  x; t = -y; } else { face = 5; s = -x; t = -y; }
     }
     if (ma == 0.f) ma = 1e-8f;
-    tex_slice(slot, face, 0.5f * (s / ma) + 0.5f, 0.5f * (t / ma) + 0.5f, out);
+    tex_slice(slot, face, 0.5f * (s / ma) + 0.5f, 0.5f * (t / ma) + 0.5f, out, /*repeat=*/false);
 }
 
 extern "C" __attribute__((always_inline))
@@ -80,9 +115,9 @@ void __tex3d_sample(void* /*sampler*/, int slot, float u, float v, float w,
     // Trilinear: bilinear on the two bracketing depth slices, lerp by w.
     const TexSlot& t = g_tex[(unsigned)slot > 7u ? 0 : slot];
     int D = t.depth < 1 ? 1 : t.depth;
-    float fw = (w - std::floor(w)) * (D - 1);
-    int z0 = (int)fw; int z1 = z0 + 1; if (z1 > D - 1) z1 = D - 1;
-    float tz = fw - z0;
+    int z0, z1;
+    float tz;
+    lin_axis(w, D, /*repeat=*/true, z0, z1, tz);
     float a[4], b[4];
     tex_slice(slot, z0, u, v, a);
     tex_slice(slot, z1, u, v, b);

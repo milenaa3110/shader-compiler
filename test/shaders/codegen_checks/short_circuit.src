@@ -20,3 +20,8 @@ fn void main() {
 # CHECK-NOT: call i32 @sideB
 # CHECK: logical.rhs:
 # CHECK: call i32 @sideB
+
+# Both call sites fold at MLIR level (the callees are pure and inlined), so the
+# value is the proof: true && true → 1.0, and no call survives.
+# CHECK-MLIR: store <4 x float> <float 1.000000e+00, float 0.000000e+00, float 0.000000e+00, float 1.000000e+00>
+# CHECK-MLIR-NOT: call i32 @sideB

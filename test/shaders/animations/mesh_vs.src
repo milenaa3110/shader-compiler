@@ -1,7 +1,8 @@
 # mesh_vs.src — Vertex shader for an indexed triangle mesh.
 # Reads per-vertex position, normal, and UV; orbits the model around Y;
-# performs perspective projection. Same source compiles for GPU (Vulkan host
-# uses a negative-height viewport for Vulkan's Y-down NDC) and CPU.
+# performs perspective projection. Same source compiles for GPU and CPU: the
+# projection is OpenGL-style and the SPIR-V backend converts gl_Position to
+# Vulkan's convention (y down, z in [0, w]).
 
 in vec3 aPos;
 in vec3 aNormal;

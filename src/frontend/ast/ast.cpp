@@ -1987,11 +1987,14 @@ Value* UniformDeclExprAST::codegen() {
     GlobalVariable* G = TheModule->getGlobalVariable(Name);
     if (!G) {
         auto *init = Constant::getNullValue(t);
+        // weak_odr, not linkonce_odr: llvm-link drops an unreferenced
+        // linkonce definition, so a declared-but-unused uniform the host
+        // references (extern "C" float uTime) would be undefined at link time.
         G = new GlobalVariable(
             *TheModule,
             t,
             false,
-            GlobalValue::LinkOnceODRLinkage,
+            GlobalValue::WeakODRLinkage,
             init,
             Name
         );

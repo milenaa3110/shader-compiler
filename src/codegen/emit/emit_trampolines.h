@@ -338,10 +338,22 @@ static bool emitPipelineTrampolines() {
     if (fsFunc) {
         StructType* outTy = StructType::getTypeByName(*Context, "FS_Output");
         if (outTy) {
+            // A shader with `discard` (MLIR generator) exports fs_has_discard,
+            // and the last FS_Output member is then its i32 live flag, not an
+            // output: it is left out of the output layout and written as a
+            // float (1 = alive, 0 = discarded) into flat_out[fs_output_floats].
+            const bool hasLive = TheModule->getGlobalVariable("fs_has_discard") != nullptr;
+            const unsigned numOut = outTy->getNumElements() - (hasLive ? 1 : 0);
             unsigned outputFloats = 0, outputDoubles = 0;
-            for (unsigned i = 0; i < outTy->getNumElements(); ++i) {
+            for (unsigned i = 0; i < numOut; ++i) {
                 outputFloats  += typeFloatCount(outTy->getElementType(i));
                 outputDoubles += typeDoubleCount(outTy->getElementType(i));
+            }
+            if (hasLive && outputFloats + 1 > PIPELINE_MAX_FS_OUT) {
+                logError(fmt::format(
+                    "fragment shader with discard declares {} output floats, but the pipeline "
+                    "supports at most {} plus the live flag", outputFloats, PIPELINE_MAX_FS_OUT - 1));
+                return false;
             }
 
             new GlobalVariable(*TheModule, i32Ty, true, GlobalValue::ExternalLinkage,
@@ -387,10 +399,16 @@ static bool emitPipelineTrampolines() {
             Builder->CreateCall(fsFunc, callArgs);
 
             unsigned offF = 0, offD = 0;
-            for (unsigned i = 0; i < outTy->getNumElements(); ++i) {
+            for (unsigned i = 0; i < numOut; ++i) {
                 Value* fieldPtr = Builder->CreateStructGEP(outTy, outStruct, i, "fld");
                 flattenValueSplit(fieldPtr, outTy->getElementType(i), flat, offF, flatD, offD, f32Ty,
                                   f64Ty);
+            }
+            if (hasLive) {
+                Value* livePtr = Builder->CreateStructGEP(outTy, outStruct, numOut, "live.ptr");
+                Value* live = Builder->CreateLoad(i32Ty, livePtr, "live");
+                Value* slot = Builder->CreateConstGEP1_32(f32Ty, flat, outputFloats, "live.slot");
+                Builder->CreateStore(Builder->CreateSIToFP(live, f32Ty, "live.f"), slot);
             }
             Builder->CreateRetVoid();
         }

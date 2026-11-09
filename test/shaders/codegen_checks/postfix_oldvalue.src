@@ -21,3 +21,6 @@ fn void main() {
 # CHECK: %[[NEW:[a-z0-9._]+]] = fadd float %[[OLD]], 1.0
 # CHECK: store float %[[NEW]], ptr %{{[a-z0-9._]+}}
 # CHECK: store float %[[OLD]], ptr %y
+
+# MLIR path: folds to (old, new) = (5, 6).
+# CHECK-MLIR: store <4 x float> <float 5.000000e+00, float 6.000000e+00, float 0.000000e+00, float 1.000000e+00>

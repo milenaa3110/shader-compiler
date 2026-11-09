@@ -23,3 +23,9 @@ fn void main() {
 
 # CHECK-LABEL: define{{.*}}@compose
 # CHECK: insertvalue [3 x <3 x float>]
+
+# MLIR path: the uniform matrix is the named wrapper struct and mat*vec is the
+# per-column fmul/fadd chain.
+# CHECK-MLIR: load %glsl.mat4x4, ptr @MVP
+# CHECK-MLIR: extractvalue %glsl.mat4x4
+# CHECK-MLIR: fmul <4 x float>

@@ -1,0 +1,31 @@
+# IP1 T1.1 — arithmetic load: ${FMAS} FMA operations per pixel.
+# Generated from test/bench/ip1/templates/t1_1_fma_fs.src (ITERS=${ITERS}).
+#
+# Four independent vec4 chains, so per iteration 16 scalar FMAs that do not
+# wait on each other (throughput, not latency, is measured). fma() is the
+# explicit builtin: GLSL.std.450 Fma on SPIR-V, llvm.fma on RISC-V, so both
+# backends do exactly FMAS fused multiply-adds whatever their contraction
+# rules. The inputs depend on vUV and uTime and the output on every chain,
+# so nothing folds to a constant or is dead. k < 1 keeps the values bounded.
+
+uniform float uTime;
+in vec2 vUV;
+out vec4 FragColor;
+
+@entry @stage(fragment)
+fn void main() {
+    vec4 a0 = vec4(vUV.x, vUV.y, uTime * 0.01, 0.5);
+    vec4 a1 = vec4(vUV.y, vUV.x, 0.25, uTime * 0.02);
+    vec4 a2 = vec4(0.75, vUV.x * vUV.y, vUV.x, 0.125);
+    vec4 a3 = vec4(vUV.y * 0.5, 0.375, uTime * 0.03, vUV.x);
+    vec4 k = vec4(0.9993, 0.9989, 0.9997, 0.9991);
+    vec4 c = vec4(0.0007, 0.0011, 0.0003, 0.0009);
+    for (int i = 0; i < ${ITERS}; i = i + 1) {
+        a0 = fma(a0, k, c);
+        a1 = fma(a1, k, c);
+        a2 = fma(a2, k, c);
+        a3 = fma(a3, k, c);
+    }
+    vec4 s = a0 + a1 + a2 + a3;
+    FragColor = vec4(fract(s.x), fract(s.y), fract(s.z + s.w), 1.0);
+}

@@ -1,0 +1,20 @@
+# IP1 T1.1 — arithmetic load: ${FMAS} FMA operations per pixel (N < 16).
+# Generated from test/bench/ip1/templates/t1_1_fma_scalar_fs.src (ITERS=${ITERS}).
+#
+# The vec4 template does 16 FMAs per iteration, so counts below 16 use one
+# scalar chain of ITERS dependent fma() calls instead. Same inputs, same
+# output mapping as t1_1_fma_fs.src; the point is to measure the frame cost
+# when the shader does almost nothing.
+
+uniform float uTime;
+in vec2 vUV;
+out vec4 FragColor;
+
+@entry @stage(fragment)
+fn void main() {
+    float a = vUV.x + vUV.y * 0.5 + uTime * 0.01;
+    for (int i = 0; i < ${ITERS}; i = i + 1) {
+        a = fma(a, 0.9993, 0.0007);
+    }
+    FragColor = vec4(fract(a), fract(vUV.y + a), fract(vUV.x * a), 1.0);
+}

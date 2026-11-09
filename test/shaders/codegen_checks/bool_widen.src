@@ -19,3 +19,10 @@ fn void main() {
 # CHECK: uitofp i1
 # CHECK-NOT: sext i1
 # CHECK-NOT: sitofp i1
+
+# Same expectations on the MLIR path (irgen_riscv_mlir):
+# CHECK-MLIR: define{{.*}}@fs_main
+# CHECK-MLIR: zext i1
+# CHECK-MLIR: uitofp i1
+# CHECK-MLIR-NOT: sext i1
+# CHECK-MLIR-NOT: sitofp i1

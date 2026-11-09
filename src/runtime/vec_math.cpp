@@ -1,6 +1,7 @@
 // vec_math.cpp — branchless vector sin/cos, no libm calls.
 
 #include "vec_math.h"
+#include "tex_inline.h"
 
 namespace {
 
@@ -183,4 +184,70 @@ extern "C" __attribute__((always_inline)) void __vsinf(const vfloat* x, vfloat* 
 
 extern "C" __attribute__((always_inline)) void __vcosf(const vfloat* x, vfloat* out) {
     *out = cosImpl(*x);
+}
+
+// ── Vector 2D texture sample ────────────────────────────────────────────────
+// The packet path used to call the scalar __tex2d_sample once per lane, with
+// the coordinates extracted and the result re-inserted lane by lane: on the
+// board every T1.2 variant ran 4-24 % slower in packet mode than in scalar
+// mode. This evaluates the same filter (tex_inline.cpp lin_axis + tex_slice:
+// VK_FILTER_LINEAR, ADDRESS_MODE_REPEAT, texel centres at (i + 0.5) / n,
+// slice 0, the same weights and the same sum order) for all lanes at once,
+// and fetches the four neighbours per channel with one indexed vector load
+// each (__builtin_masked_gather -> RVV vluxei).
+
+namespace {
+
+typedef bool vbool __attribute__((ext_vector_type(SHADER_PACKET_WIDTH)));
+
+inline void lin_axis_v(vfloat u, int n, vint& i0, vint& i1, vfloat& t) {
+    u = u - __builtin_elementwise_floor(u);
+    const vfloat x = u * (float)n - 0.5f;
+    const vfloat f = __builtin_elementwise_floor(x);
+    t = x - f;
+    i0 = __builtin_convertvector(f, vint);
+    i1 = i0 + 1;
+    i0 = (i0 < 0 ? i0 + n : i0);   // x in [-0.5, n - 0.5): i0 >= -1, i1 <= n
+    i1 = (i1 >= n ? i1 - n : i1);
+}
+
+}  // namespace
+
+extern "C" __attribute__((always_inline))
+void __vtex2d_sample(int slot, const vfloat* u, const vfloat* v, vfloat* out) {
+    const TexSlot& t = g_tex[(unsigned)slot > 7u ? 0 : slot];
+    if (!t.data) {
+        out[0] = out[1] = out[2] = out[3] = (vfloat)0.0f;
+        return;
+    }
+    vint x0, x1, y0, y1;
+    vfloat tx, ty;
+    lin_axis_v(*u, t.w, x0, x1, tx);
+    lin_axis_v(*v, t.h, y0, y1, ty);
+    const vfloat w00 = (1.f - tx) * (1.f - ty), w10 = tx * (1.f - ty);
+    const vfloat w01 = (1.f - tx) * ty,         w11 = tx * ty;
+    const vint r0 = y0 * t.w, r1 = y1 * t.w;
+    const vbool all = (vbool)true;
+    if (t.format == TEX_RGBA8) {
+        // One 32-bit gather per neighbour fetches all four channels; the
+        // bytes are blended, then scaled by 1/255 once, as tex_inline does.
+        const unsigned* base = reinterpret_cast<const unsigned*>(t.data);
+        const vuint q00 = __builtin_masked_gather(all, r0 + x0, base);
+        const vuint q10 = __builtin_masked_gather(all, r0 + x1, base);
+        const vuint q01 = __builtin_masked_gather(all, r1 + x0, base);
+        const vuint q11 = __builtin_masked_gather(all, r1 + x1, base);
+        for (int c = 0; c < 4; ++c) {
+            const unsigned s = 8u * c;
+            auto ch = [&](vuint q) { return __builtin_convertvector((q >> s) & 0xFFu, vfloat); };
+            out[c] = (ch(q00) * w00 + ch(q10) * w10 + ch(q01) * w01 + ch(q11) * w11) * (1.f / 255.f);
+        }
+        return;
+    }
+    const vint i00 = (r0 + x0) * 4, i10 = (r0 + x1) * 4;
+    const vint i01 = (r1 + x0) * 4, i11 = (r1 + x1) * 4;
+    for (int c = 0; c < 4; ++c) {
+        const float* base = t.data + c;
+        out[c] = __builtin_masked_gather(all, i00, base) * w00 + __builtin_masked_gather(all, i10, base) * w10
+               + __builtin_masked_gather(all, i01, base) * w01 + __builtin_masked_gather(all, i11, base) * w11;
+    }
 }

@@ -1,0 +1,19 @@
+# Regression test: found by parser_fuzz (libFuzzer + ASan/UBSan) on the 4-byte
+# input "v<3;". lookupVar returns nullptr for an unknown name WITHOUT logging a
+# diagnostic, so a null type flows on through sema; codegen is what finally
+# reports it. The matrix guard in typeExpr's Binary case then checked only the
+# inferred result type before dereferencing both operands:
+#
+#     if (t && (l->isMatrix() || r->isMatrix()))
+#
+# A comparison infers bool no matter what its operands are, so t was non-null
+# while l was not — a null dereference on every malformed comparison, not just
+# matrix ones. The fuzzer also produced "bz<2<ea;", the same fault one level of
+# chaining deeper; both are fixed by the same l && r check.
+#
+# This must be REJECTED with a diagnostic, never by crashing: run_reject_tests
+# counts exit >= 128 as a failure even though it is non-zero.
+
+v < 3;
+
+# EXPECT-ERROR: Unknown variable or uniform: v
