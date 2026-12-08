@@ -1,0 +1,40 @@
+# IP1 T1.4 — arithmetic intensity: one streamed texture read + ${FMAS} FMAs per pixel.
+# Generated from test/bench/ip1/templates/t1_4_intensity_fs.src (ITERS=${ITERS}).
+#
+# The read is exactly STREAM copy's (${TEX}x${TEX} texture at twice the
+# render size, own 2x2 texel block per pixel, no reuse); then the loaded
+# texel seeds four independent vec4 FMA chains as in T1.1 (16 FMAs per
+# iteration). Sweeping FMAS moves the same memory traffic from bandwidth
+# bound (STREAM copy, FMAS = 0) towards compute bound (T1.1): the roofline
+# ridge point of each backend lies where the time stops being flat.
+
+uniform float uTime;
+uniform sampler2D tex;
+in vec2 vUV;
+out vec4 FragColor;
+
+@entry @stage(fragment)
+fn void main() {
+    # Halved: x = 1 is the fixed point of fma(x, k, c) in every lane
+    # (c / (1 - k) = 1) and the texture's alpha is 1, so unscaled chains
+    # sat on an integer sum and fract() flipped 0 <-> 1 on the last bit.
+    vec4 t = texture(tex, vUV) * 0.5;
+    vec4 a0 = t;
+    vec4 a1 = t.yzwx;
+    vec4 a2 = t.zwxy;
+    vec4 a3 = t.wxyz;
+    vec4 k = vec4(0.9993, 0.9989, 0.9997, 0.9991);
+    vec4 c = vec4(0.0007, 0.0011, 0.0003, 0.0009);
+    for (int i = 0; i < ${ITERS}; i = i + 1) {
+        a0 = fma(a0, k, c);
+        a1 = fma(a1, k, c);
+        a2 = fma(a2, k, c);
+        a3 = fma(a3, k, c);
+    }
+    # Every lane stays in [0, 1), so s is in [0, 4): scale instead of fract().
+    # The texel input differs by up to 1 LSB between the backends (filtering),
+    # and with the noise channel in every lane fract() would turn that into
+    # 0 <-> 1 flips all over the frame.
+    vec4 s = (a0 + a1 + a2 + a3) * 0.25;
+    FragColor = vec4(s.x, s.y, (s.z + s.w) * 0.5, 1.0);
+}

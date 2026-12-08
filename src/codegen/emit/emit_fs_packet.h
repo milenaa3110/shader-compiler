@@ -35,6 +35,9 @@ class PacketEmitter {
  public:
     // Main entry point: converts scalar AST into a vectorized LLVM function
     bool run(const std::vector<ExprAST*>& program);
+    // Why the last run() fell back to scalar code: the first bail() site
+    // (later ones only cascade), or a setup check in run(). Empty on success.
+    const std::string& bailReason() const { return bailReason_; }
 
  private:
     struct Slot {
@@ -66,6 +69,7 @@ class PacketEmitter {
     std::map<std::string, std::vector<AllocaInst*>> outAlloca_;
     BasicBlock* entryBB_ = nullptr;
     bool bailed_ = false;
+    std::string bailReason_;
 
     // Masking machinery for predicated execution (if-conversion / SPMD-on-SIMD)
     Value* mask_ = nullptr;       // Structural mask (<W x i1>)
@@ -107,7 +111,15 @@ class PacketEmitter {
     VectorType* vty(Type* elem) { return FixedVectorType::get(elem, kW); }
     Value* splat(Value* scalar) { return Builder->CreateVectorSplat(kW, scalar); }
     unsigned compCount(const glsl::Type* t);
-    void bail() { bailed_ = true; }
+    void bail(const std::string& why = {}, int line = __builtin_LINE()) {
+        if (!bailed_ && bailReason_.empty())
+            bailReason_ = (why.empty() ? "" : why + " ") + "[emit_fs_packet.h:" + std::to_string(line) + "]";
+        bailed_ = true;
+    }
+    bool fail(const std::string& why) {
+        bailReason_ = why;
+        return false;
+    }
 
     Value* loadComp(Value* soa, unsigned slot);
     void storeComp(Value* soa, unsigned slot, Value* v);
@@ -123,6 +135,7 @@ class PacketEmitter {
     PacketValue emitCtor(CallExprAST* c);
     PacketValue emitTexture(CallExprAST* c);
     PacketValue emitBuiltin(CallExprAST* c);
+    PacketValue emitSsboLoad(MatrixAccessExprAST* e);
 
     // ── Uniformity (divergence) analysis ─────────────────────────────────────
     // Values that provably hold the same result in every lane do not need to be
@@ -483,7 +496,7 @@ inline PacketValue PacketEmitter::emitVariable(VariableExprAST* v) {
             pv.ty = t;
             unsigned nc = compCount(t);
             if (nc == 0) {
-                bail();
+                bail("global '" + v->Name + "' of type " + (t ? t->toString() : std::string("?")));
                 return {};
             }
             if (nc == 1) {
@@ -876,7 +889,7 @@ inline PacketValue PacketEmitter::emitBuiltin(CallExprAST* c) {
     };
 
     if (a.empty() || !isF(a[0])) {
-        bail();
+        bail("builtin " + F + "() on a non-float argument");
         return {};
     }
 
@@ -1153,7 +1166,7 @@ inline PacketValue PacketEmitter::emitBuiltin(CallExprAST* c) {
         }
         return r;
     }
-    bail();
+    bail("builtin " + F + "()");
     return {};
 }
 
@@ -1252,6 +1265,60 @@ inline PacketValue PacketEmitter::emitTexture(CallExprAST* c) {
     return r;
 }
 
+// Read of a storage buffer element, buf[i], with a per-lane index: one
+// masked gather per component. Only float scalars and vectors are handled
+// (everything the IP1 STREAM shaders read); anything else bails to scalar.
+// The buffer is the module's `external global ptr` named after it (see
+// SsboLoadLowering in ShaderToLLVM.cpp), and the element stride is the
+// LLVM alloc size of the element type the scalar path GEPs with:
+// float 4, vec2 8, vec3/vec4 16 bytes. Inactive lanes (packet tails,
+// outside the triangle, a branch not taken) may hold garbage indices, so
+// the gather is masked with the effective mask and yields 0 there.
+inline PacketValue PacketEmitter::emitSsboLoad(MatrixAccessExprAST* e) {
+    auto* var = llvm::dyn_cast<VariableExprAST>(e->Object);
+    const glsl::Type* t = e->getType();
+    if (!var || e->Index2 || !t || !TheModule || localVars_.count(var->Name)) {
+        bail();
+        return {};
+    }
+    GlobalVariable* G = TheModule->getGlobalVariable(var->Name);
+    if (!G || !G->isDeclaration() || !G->getValueType()->isPointerTy() ||
+        G->getMetadata("shader.sampler.kind")) {
+        bail();
+        return {};
+    }
+    const glsl::Type* et = t->isVector() ? t->elementType() : t;
+    const unsigned nc = t->isVector() ? compCount(t) : 1;
+    if (!et || !et->isFloat() || t->isMatrix() || nc == 0 || nc > 4) {
+        bail();
+        return {};
+    }
+    const uint64_t stride = nc == 1 ? 4 : nc == 2 ? 8 : 16;
+    PacketValue idx = emit(e->Index);
+    if (bailed_ || idx.comps.size() != 1 || !idx.ty || !(idx.ty->isInt() || idx.ty->isUint())) {
+        bail();
+        return {};
+    }
+    Type* i8 = Type::getInt8Ty(*Context);
+    Type* i64 = Type::getInt64Ty(*Context);
+    Type* ptrTy = PointerType::getUnqual(*Context);
+    LoadInst* base = Builder->CreateLoad(ptrTy, G, var->Name + ".base");
+    base->setMetadata(LLVMContext::MD_invariant_load, MDNode::get(*Context, {}));
+    Value* i = idx.ty->isUint() ? Builder->CreateZExt(idx.comps[0], vty(i64), "sidx")
+                                : Builder->CreateSExt(idx.comps[0], vty(i64), "sidx");
+    Value* byteOff = Builder->CreateMul(i, splat(ConstantInt::get(i64, stride)), "soff");
+    Value* m = effMask();
+    Value* zero = splat(ConstantFP::get(f32_, 0.0));
+    PacketValue r;
+    r.ty = t;
+    for (unsigned c = 0; c < nc; ++c) {
+        Value* off = c ? Builder->CreateAdd(byteOff, splat(ConstantInt::get(i64, 4 * c)), "soffc") : byteOff;
+        Value* ptrs = Builder->CreateGEP(i8, base, off, "sptr");
+        r.comps.push_back(Builder->CreateMaskedGather(vty(f32_), ptrs, Align(4), m, zero, "sload"));
+    }
+    return r;
+}
+
 inline PacketValue PacketEmitter::emit(ExprAST* e) {
     if (!e || bailed_) {
         bail();
@@ -1275,10 +1342,29 @@ inline PacketValue PacketEmitter::emit(ExprAST* e) {
             return emitMember(llvm::cast<MemberAccessExprAST>(e));
         case K::Ternary:
             return emitTernary(llvm::cast<TernaryExprAST>(e));
+        case K::MatrixAccess:
+            return emitSsboLoad(llvm::cast<MatrixAccessExprAST>(e));
         case K::Call: {
             auto* c = llvm::cast<CallExprAST>(e);
             const std::string& F = c->Callee;
             if (F == "texture") return emitTexture(c);
+            if (F == "int" && c->Args.size() == 1) {
+                // int(x): truncation toward zero per lane (fptosi), as GLSL.
+                PacketValue a = emit(c->Args[0]);
+                if (bailed_ || a.comps.size() != 1) {
+                    bail();
+                    return {};
+                }
+                const glsl::Type* at = a.ty;
+                Value* v = a.comps[0];
+                if (at && at->isFloat())
+                    v = Builder->CreateFPToSI(v, vty(i32_), "toint");
+                else if (!at || !(at->isInt() || at->isUint())) {
+                    bail("int() of a non-numeric value");
+                    return {};
+                }
+                return { { v }, e->getType() };
+            }
             if (F == "float" || F == "vec2" || F == "vec3" || F == "vec4" || F == "mat2" ||
                 F == "mat3" || F == "mat4")
                 return emitCtor(c);
@@ -1307,11 +1393,11 @@ inline PacketValue PacketEmitter::emit(ExprAST* e) {
                     r.comps.push_back(Builder->CreateSIToFP(cc, vty(f32_), "vcvt"));
                 return r;
             }
-            bail();
+            bail("implicit cast " + in.ty->toString() + " -> " + dt->toString());
             return {};
         }
         default:
-            bail();
+            bail("expression kind " + std::to_string(static_cast<int>(e->getKind())));
             return {};
     }
 }
@@ -1469,7 +1555,7 @@ inline void PacketEmitter::emitStmt(ExprAST* s) {
             return;
         }
         default:
-            bail();
+            bail("statement kind " + std::to_string(static_cast<int>(s->getKind())));
             return;
     }
 }
@@ -1625,7 +1711,7 @@ inline bool PacketEmitter::run(const std::vector<ExprAST*>& program) {
                 break;
             }
     }
-    if (!entry || !entry->Body) return false;
+    if (!entry || !entry->Body) return fail("no vertex/fragment entry");
     stage_ = *entry->Attrs.stage;
     const bool isVS = (stage_ == ShaderStage::Vertex);
 
@@ -1646,7 +1732,7 @@ inline bool PacketEmitter::run(const std::vector<ExprAST*>& program) {
         auto* sv = llvm::dyn_cast_or_null<StageVarDeclAST>(n);
         if (!sv) continue;
         unsigned nc = compOf(sv->TypeName);
-        if (nc == 0) return false;
+        if (nc == 0) return fail("stage variable of type " + sv->TypeName);
         if (sv->isInput) {
             varyings_[sv->Name] = { vOff, nc, nullptr };
             vOff += nc;
@@ -1659,7 +1745,7 @@ inline bool PacketEmitter::run(const std::vector<ExprAST*>& program) {
     auto* ptrTy = PointerType::getUnqual(*Context);
     auto* voidTy = Type::getVoidTy(*Context);
     const char* fname = isVS ? "vs_packet" : "fs_packet";
-    if (TheModule->getFunction(fname)) return false;
+    if (TheModule->getFunction(fname)) return fail(std::string(fname) + " already defined");
     auto* fnTy = isVS ? FunctionType::get(voidTy, { ptrTy, i32_, i32_, ptrTy }, false)
                       : FunctionType::get(voidTy, { ptrTy, ptrTy, ptrTy, ptrTy }, false);
     auto* F = Function::Create(fnTy, Function::ExternalLinkage, fname, TheModule.get());

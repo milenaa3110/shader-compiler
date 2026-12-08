@@ -12,11 +12,15 @@
 // --video does, without encoding it — the cost a CPU consumer of the image pays.
 // --texture N (fragment hosts): bind procedural_texture.h's N x N texture to
 // sampler slot / binding 0 (linear filter, repeat), the same bytes on both.
+// --ssbo N (fragment hosts): bind an N x N array of vec4 (16 B each, the
+// texture's bytes / 255, procedural_buffer_vec4) as the storage buffer at
+// binding 0 — the RISC-V host's `sdata` global, the shader's `sdata[]`.
 struct BenchmarkOptions {
     bool video = false;
     bool bench = false;
     bool readback = false;
     int texture = 0;
+    int ssbo = 0;
     int width = 0, height = 0, frames = 0, verts = 0;
     BenchmarkOptions(int& argc, char** argv) {
         int dst = 1;
@@ -39,6 +43,7 @@ struct BenchmarkOptions {
             else if (!std::strcmp(argv[i], "--frames")) frames = positive(i, "--frames");
             else if (!std::strcmp(argv[i], "--verts")) verts = positive(i, "--verts");
             else if (!std::strcmp(argv[i], "--texture")) texture = positive(i, "--texture");
+            else if (!std::strcmp(argv[i], "--ssbo")) ssbo = positive(i, "--ssbo");
             else if (!std::strcmp(argv[i], "--video")) video = true;
             else if (!std::strcmp(argv[i], "--no-video")) video = false;
             else if (!std::strcmp(argv[i], "--bench")) bench = true;

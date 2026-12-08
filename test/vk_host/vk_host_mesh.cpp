@@ -96,6 +96,10 @@ int main(int argc, char** argv) {
     const char* animName = (argc > 3) ? argv[3] : "mesh";
     if (argc > 4) NFRAMES = std::atoi(argv[4]);
     std::string meshSpec = (argc > 5) ? argv[5] : "icosphere:3";
+    // --size WxH / --frames N (IP1): override the default 768x768 and the
+    // positional frame count, before any image is created.
+    if (options.width)  { W = options.width; H = options.height; }
+    if (options.frames) NFRAMES = options.frames;
 
     Mesh mesh = loadMesh(meshSpec);
     if (mesh.indices.empty()) {
@@ -469,10 +473,24 @@ int main(int argc, char** argv) {
     dep.dstStageMask = dep.srcStageMask;
     dep.dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT |
                         VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+    // Outgoing dependency, as in vk_host_fragment.cpp: the colour writes must
+    // be finished before the readback copy recorded after the render pass.
+    // Without it, on the tile-based PowerVR the copy raced the tile stores:
+    // T1.5 on the board (2026-11-12) read back garbage for frame 0 of
+    // icosphere:6 and teddy (100 % of pixels off) and, for later frames,
+    // possibly the previous frame's image. LavaPipe never showed it.
+    VkSubpassDependency depOut{};
+    depOut.srcSubpass    = 0;
+    depOut.dstSubpass    = VK_SUBPASS_EXTERNAL;
+    depOut.srcStageMask  = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+    depOut.srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+    depOut.dstStageMask  = VK_PIPELINE_STAGE_TRANSFER_BIT;
+    depOut.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+    VkSubpassDependency deps[2] = {dep, depOut};
     VkRenderPassCreateInfo rpCI{VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO};
     rpCI.attachmentCount = 2; rpCI.pAttachments = atts;
     rpCI.subpassCount = 1;    rpCI.pSubpasses   = &sub;
-    rpCI.dependencyCount = 1; rpCI.pDependencies = &dep;
+    rpCI.dependencyCount = 2; rpCI.pDependencies = deps;
     VkRenderPass renderPass; VK(vkCreateRenderPass(device, &rpCI, nullptr, &renderPass));
 
     VkImageView fbViews[2] = {colorView, depthView};
@@ -580,10 +598,43 @@ int main(int argc, char** argv) {
 
     // ── Readback buffer ───────────────────────────────────────────────────────
     VkDeviceSize readSz = (VkDeviceSize)W * H * 4;
+    // As vk_host_fragment.cpp: the CPU reads this buffer every frame, so prefer
+    // HOST_CACHED memory (an uncached 4 MB memcpy costs ~10 ms on the K1) and
+    // keep it mapped; non-coherent memory is invalidated before each read.
     VkBuffer readBuf; VkDeviceMemory readMem;
-    makeBuffer(readSz, VK_BUFFER_USAGE_TRANSFER_DST_BIT,
-        VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
-        readBuf, readMem);
+    {
+        VkBufferCreateInfo bci{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+        bci.size = readSz; bci.usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+        bci.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+        VK(vkCreateBuffer(device, &bci, nullptr, &readBuf));
+    }
+    VkMemoryRequirements readReq;
+    vkGetBufferMemoryRequirements(device, readBuf, &readReq);
+    uint32_t readType = UINT32_MAX;
+    for (VkMemoryPropertyFlags want : {
+             VkMemoryPropertyFlags(VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT |
+                                   VK_MEMORY_PROPERTY_HOST_COHERENT_BIT),
+             VkMemoryPropertyFlags(VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT),
+             VkMemoryPropertyFlags(VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT)}) {
+        for (uint32_t i = 0; i < memProps.memoryTypeCount && readType == UINT32_MAX; ++i)
+            if ((readReq.memoryTypeBits & (1u << i)) && (memProps.memoryTypes[i].propertyFlags & want) == want)
+                readType = i;
+        if (readType != UINT32_MAX) break;
+    }
+    if (readType == UINT32_MAX) { logError("No host-visible memory type for readback"); return 1; }
+    const VkMemoryPropertyFlags readFlags = memProps.memoryTypes[readType].propertyFlags;
+    const bool readCoherent = readFlags & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+    std::printf("Readback memory: type %u (%s%s)\n", readType,
+                (readFlags & VK_MEMORY_PROPERTY_HOST_CACHED_BIT) ? "cached" : "uncached",
+                readCoherent ? ", coherent" : ", non-coherent");
+    {
+        VkMemoryAllocateInfo ai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+        ai.allocationSize = readReq.size; ai.memoryTypeIndex = readType;
+        VK(vkAllocateMemory(device, &ai, nullptr, &readMem));
+        VK(vkBindBufferMemory(device, readBuf, readMem, 0));
+    }
+    void* readPtr = nullptr;
+    VK(vkMapMemory(device, readMem, 0, VK_WHOLE_SIZE, 0, &readPtr));
 
     // ── Per-frame command buffer ──────────────────────────────────────────────
     VkCommandBufferAllocateInfo cbAI{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
@@ -607,6 +658,10 @@ int main(int argc, char** argv) {
     std::vector<uint8_t> pixels(W * H * 4);
     double total_ms = 0.0;
     uint32_t indexCount = (uint32_t)mesh.indices.size();
+    // Per-frame CPU phases (IP1 T1.9), as vk_host_fragment.cpp: record, submit,
+    // wait (fence; includes the image copy when reading back), readback (map +
+    // memcpy). host = record + submit + wait. GPU timestamps are separate.
+    const bool readback = options.video || options.readback;
 
     for (int frame = 0; frame < NFRAMES; ++frame) {
         auto t0 = std::chrono::high_resolution_clock::now();
@@ -662,27 +717,50 @@ int main(int argc, char** argv) {
         VkBufferImageCopy region{};
         region.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
         region.imageExtent      = {(uint32_t)W, (uint32_t)H, 1};
-        if (options.video) vkCmdCopyImageToBuffer(cmd, colorImg,
-                               VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-                               readBuf, 1, &region);
+        if (readback) {
+            vkCmdCopyImageToBuffer(cmd, colorImg, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                                   readBuf, 1, &region);
+            VkBufferMemoryBarrier toHost{VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER};
+            toHost.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+            toHost.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
+            toHost.srcQueueFamilyIndex = toHost.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+            toHost.buffer = readBuf; toHost.offset = 0; toHost.size = VK_WHOLE_SIZE;
+            vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT,
+                                 0, 0, nullptr, 1, &toHost, 0, nullptr);
+        }
         VK(vkEndCommandBuffer(cmd));
+        auto t_rec = std::chrono::high_resolution_clock::now();
 
         VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
         si.commandBufferCount = 1; si.pCommandBuffers = &cmd;
         VK(vkQueueSubmit(queue, 1, &si, fence));
+        auto t_sub = std::chrono::high_resolution_clock::now();
         VK(vkWaitForFences(device, 1, &fence, VK_TRUE, UINT64_MAX));
         VK(vkResetFences(device, 1, &fence));
+        auto t1 = std::chrono::high_resolution_clock::now();
+        if (readback) {
+            if (!readCoherent) {
+                VkMappedMemoryRange range{VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE};
+                range.memory = readMem; range.offset = 0; range.size = VK_WHOLE_SIZE;
+                VK(vkInvalidateMappedMemoryRanges(device, 1, &range));
+            }
+            std::memcpy(pixels.data(), readPtr, pixels.size());
+        }
+        auto t_rb = std::chrono::high_resolution_clock::now();
         VK(vkResetCommandBuffer(cmd, 0));
 
-        auto t1 = std::chrono::high_resolution_clock::now();
-        total_ms += std::chrono::duration<double, std::milli>(t1 - t0).count();
-        gpuTimer.collect();
+        auto dms = [](auto a, auto b) { return std::chrono::duration<double, std::milli>(b - a).count(); };
+        const double host_ms = dms(t0, t1);
+        total_ms += host_ms;
+        const double device_ms = gpuTimer.collect();
+        std::cout << "[" << animName << "] frame " << frame << " t=" << pc.uTime
+                  << "  host " << host_ms << " ms  device ";
+        if (device_ms < 0) std::cout << "n/a";
+        else               std::cout << device_ms << " ms";
+        std::cout << "  phases record " << dms(t0, t_rec) << " submit " << dms(t_rec, t_sub)
+                  << " wait " << dms(t_sub, t1) << " readback " << dms(t1, t_rb) << "\n";
 
         if (options.video) {
-            void* mapped;
-            VK(vkMapMemory(device, readMem, 0, readSz, 0, &mapped));
-            std::memcpy(pixels.data(), mapped, pixels.size());
-            vkUnmapMemory(device, readMem);
 
             if (!ffpipe) ffpipe = popen(ff_cmd, "w");
             if (ffpipe)
@@ -730,6 +808,7 @@ int main(int argc, char** argv) {
     vkDestroyImage(device, depthImg, nullptr);   vkFreeMemory(device, depthMem, nullptr);
     vkDestroyImageView(device, colorView, nullptr);
     vkDestroyImage(device, colorImg, nullptr);   vkFreeMemory(device, colorMem, nullptr);
+    vkUnmapMemory(device, readMem);
     vkDestroyBuffer(device, readBuf, nullptr);   vkFreeMemory(device, readMem, nullptr);
     vkDestroyBuffer(device, vbo, nullptr);       vkFreeMemory(device, vboMem, nullptr);
     vkDestroyBuffer(device, ibo, nullptr);       vkFreeMemory(device, iboMem, nullptr);

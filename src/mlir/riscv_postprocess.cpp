@@ -108,7 +108,7 @@ bool process(std::unique_ptr<llvm::LLVMContext> ctx, std::unique_ptr<llvm::Modul
         bool ok = pe.run(program);
         if (std::getenv("SHADER_EMIT_PACKET"))
             std::cout << (ok ? "Emitted packet (SPMD width " : "packet: bailed (")
-                      << (ok ? std::to_string(fspacket::kW) + ")" : "unsupported constructs)") << "\n";
+                      << (ok ? std::to_string(fspacket::kW) : pe.bailReason()) << ")\n";
     }
 
     if (!TheModule->getGlobalVariable("__shader_packet_width")) {

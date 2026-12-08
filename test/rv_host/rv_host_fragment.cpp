@@ -27,6 +27,10 @@
 
 // uTime uniform (defined in the FS LLVM module)
 extern "C" float uTime;
+// Storage buffer of the IP1 SSBO STREAM shaders (`buffer vec4 sdata[]`): the
+// shader module declares it external, so the host defines it. Unused (and
+// harmless) for every other fragment shader.
+extern "C" { void* sdata = nullptr; }
 
 #ifndef ANIM_NAME
 #define ANIM_NAME "anim"
@@ -66,6 +70,15 @@ int main(int argc, char** argv) {
         texels = procedural_texture_rgba8(n);
         bind_texture_rgba8(0, texels.data(), n, n);
         std::printf("[" ANIM_NAME "] texture %dx%d RGBA8 bound to slot 0\n", n, n);
+    }
+    // --ssbo N: the same floats the Vulkan host uploads as its storage buffer.
+    std::vector<float> sbuf;
+    if (options.ssbo) {
+        const int n = options.ssbo;
+        sbuf = procedural_buffer_vec4(n);
+        sdata = sbuf.data();
+        std::printf("[" ANIM_NAME "] ssbo %dx%d vec4 (%zu bytes) bound as sdata\n", n, n,
+                    sbuf.size() * sizeof(float));
     }
     mkdir("result", 0755);
     std::vector<unsigned char> img((size_t)W * H * 3);

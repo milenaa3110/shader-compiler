@@ -75,6 +75,11 @@ int main(int argc, char** argv) {
     const char* name      = (argc > 1) ? argv[1] : ANIM_NAME;
     int          nframes  = (argc > 2) ? std::atoi(argv[2]) : NFRAMES;
     std::string  meshSpec = (argc > 3) ? argv[3] : "icosphere:3";
+    // --size WxH / --frames N override the compile-time size and the
+    // positional frame count (IP1: one binary measured at several sizes).
+    const int W = options.width ? options.width : WIDTH;
+    const int H = options.height ? options.height : HEIGHT;
+    if (options.frames) nframes = options.frames;
 
     Mesh mesh = loadMesh(meshSpec);
     if (mesh.vertices.empty()) {
@@ -151,7 +156,7 @@ int main(int argc, char** argv) {
     float defaultKd[4] = { 210.f/255, 170.f/255, 130.f/255, 1.f };
 
     PipelineDesc desc{
-        WIDTH, HEIGHT,
+        W, H,
         /*vert_count=*/(int)mesh.vertices.size(),
         /*vbuf=*/vbuf.data(),
         /*indices=*/mesh.indices.data(),
@@ -161,14 +166,14 @@ int main(int argc, char** argv) {
     desc.cull = CullMode::Back;
 
     mkdir("result", 0755);
-    std::vector<unsigned char> img(WIDTH * HEIGHT * 3);
+    std::vector<unsigned char> img((size_t)W * H * 3);
 
     char ff_cmd[512];
     std::snprintf(ff_cmd, sizeof(ff_cmd),
         "ffmpeg -y -f rawvideo -pixel_format rgb24 -video_size %dx%d "
         "-framerate %d -i pipe:0 "
         "-c:v libx264 -pix_fmt yuv420p -crf 20 result/%s_rv.mp4 2>/dev/null",
-        WIDTH, HEIGHT, FPS, name);
+        W, H, FPS, name);
     FILE* ffpipe = nullptr;
 
     double total_ms = 0.0;
@@ -181,6 +186,7 @@ int main(int argc, char** argv) {
         // `clear=true` only on the first iteration; subsequent ranges
         // accumulate into the same framebuffer + zbuffer.
         bool firstRange = true;
+        PipelinePhaseTimes ph{};   // summed over the draw ranges (one per material)
         auto drawRange = [&](uint32_t fi, uint32_t ic, int matId) {
             const MatTex* tx;
             const float* kd;
@@ -199,6 +205,9 @@ int main(int argc, char** argv) {
             desc.index_count  = (int)ic;
             desc.clear        = firstRange;
             render_pipeline(desc, img.data());
+            const PipelinePhaseTimes& p = pipeline_last_phases;
+            ph.vertex_ms += p.vertex_ms; ph.clear_ms += p.clear_ms;
+            ph.setup_ms += p.setup_ms;   ph.raster_ms += p.raster_ms;
             firstRange = false;
         };
 
@@ -212,6 +221,10 @@ int main(int argc, char** argv) {
         auto t1 = std::chrono::high_resolution_clock::now();
         double ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
         total_ms += ms;
+        // One line per frame (IP1 run_ip1.py format), outside the timed region.
+        std::cout << "[" << name << "] frame " << frame << " t=" << uTime << "  " << ms
+                  << " ms  phases vertex " << ph.vertex_ms << " clear " << ph.clear_ms
+                  << " setup " << ph.setup_ms << " raster " << ph.raster_ms << "\n";
 
         if (options.video && !ffpipe) ffpipe = popen(ff_cmd, "w");
         if (ffpipe) std::fwrite(img.data(), 1, img.size(), ffpipe);
@@ -225,7 +238,7 @@ int main(int argc, char** argv) {
             std::snprintf(ppm, sizeof(ppm), "result/%s_rv.ppm", name);
             FILE* f = std::fopen(ppm, "wb");
             if (f) {
-                std::fprintf(f, "P6\n%d %d\n255\n", WIDTH, HEIGHT);
+                std::fprintf(f, "P6\n%d %d\n255\n", W, H);
                 std::fwrite(img.data(), 1, img.size(), f);
                 std::fclose(f);
             }

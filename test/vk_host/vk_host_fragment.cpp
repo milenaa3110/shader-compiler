@@ -469,7 +469,101 @@ int main(int argc, char** argv) {
         vkUpdateDescriptorSets(device, 1, &wds, 0, nullptr);
         std::printf("[%s] texture %dx%d bound to set 0 binding 0\n", animName, n, n);
     }
+    // ── Optional storage buffer (--ssbo N): procedural_buffer_vec4's floats in
+    //    device-local memory (staging copy, as the texture), set 0 binding 0,
+    //    fragment stage, read only. Shares the texture's set variables: the
+    //    SPIR-V backend numbers samplers and SSBOs independently from 0, so a
+    //    shader with both would collide at binding 0 — refused here. ──────
+    VkBuffer ssboBuf = VK_NULL_HANDLE;
+    VkDeviceMemory ssboMem = VK_NULL_HANDLE;
+    if (options.ssbo) {
+        if (options.texture) { logError("--texture and --ssbo both use set 0 binding 0"); return 1; }
+        const int n = options.ssbo;
+        const auto floats = procedural_buffer_vec4(n);
+        const VkDeviceSize bytes = floats.size() * sizeof(float);
+        auto makeBuf = [&](VkBufferUsageFlags usage, VkMemoryPropertyFlags props, VkBuffer& buf, VkDeviceMemory& mem) {
+            VkBufferCreateInfo bCI{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+            bCI.size = bytes; bCI.usage = usage;
+            VK(vkCreateBuffer(device, &bCI, nullptr, &buf));
+            VkMemoryRequirements req;
+            vkGetBufferMemoryRequirements(device, buf, &req);
+            VkMemoryAllocateInfo ai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+            ai.allocationSize = req.size;
+            ai.memoryTypeIndex = findMem(req.memoryTypeBits, props);
+            VK(vkAllocateMemory(device, &ai, nullptr, &mem));
+            VK(vkBindBufferMemory(device, buf, mem, 0));
+        };
+        makeBuf(VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+                VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, ssboBuf, ssboMem);
+        VkBuffer stage; VkDeviceMemory stageMem;
+        makeBuf(VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+                VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, stage, stageMem);
+        void* sp;
+        VK(vkMapMemory(device, stageMem, 0, bytes, 0, &sp));
+        std::memcpy(sp, floats.data(), bytes);
+        vkUnmapMemory(device, stageMem);
+
+        VkCommandPoolCreateInfo upPoolCI{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
+        upPoolCI.queueFamilyIndex = qFamilyIdx;
+        VkCommandPool upPool;
+        VK(vkCreateCommandPool(device, &upPoolCI, nullptr, &upPool));
+        VkCommandBufferAllocateInfo upAI{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
+        upAI.commandPool = upPool; upAI.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY; upAI.commandBufferCount = 1;
+        VkCommandBuffer up;
+        VK(vkAllocateCommandBuffers(device, &upAI, &up));
+        VkCommandBufferBeginInfo upBegin{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+        upBegin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+        VK(vkBeginCommandBuffer(up, &upBegin));
+        VkBufferCopy region{0, 0, bytes};
+        vkCmdCopyBuffer(up, stage, ssboBuf, 1, &region);
+        VkBufferMemoryBarrier bb{VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER};
+        bb.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+        bb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+        bb.srcQueueFamilyIndex = bb.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        bb.buffer = ssboBuf; bb.offset = 0; bb.size = VK_WHOLE_SIZE;
+        vkCmdPipelineBarrier(up, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+                             0, 0, nullptr, 1, &bb, 0, nullptr);
+        VK(vkEndCommandBuffer(up));
+        VkSubmitInfo upSubmit{VK_STRUCTURE_TYPE_SUBMIT_INFO};
+        upSubmit.commandBufferCount = 1; upSubmit.pCommandBuffers = &up;
+        VK(vkQueueSubmit(queue, 1, &upSubmit, VK_NULL_HANDLE));
+        VK(vkQueueWaitIdle(queue));
+        vkDestroyCommandPool(device, upPool, nullptr);
+        vkDestroyBuffer(device, stage, nullptr);
+        vkFreeMemory(device, stageMem, nullptr);
+
+        VkDescriptorSetLayoutBinding dslb{};
+        dslb.binding = 0;
+        dslb.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+        dslb.descriptorCount = 1;
+        dslb.stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;
+        VkDescriptorSetLayoutCreateInfo dslCI{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
+        dslCI.bindingCount = 1; dslCI.pBindings = &dslb;
+        VK(vkCreateDescriptorSetLayout(device, &dslCI, nullptr, &texSetLayout));
+        VkDescriptorPoolSize ps{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1};
+        VkDescriptorPoolCreateInfo dpCI{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
+        dpCI.maxSets = 1; dpCI.poolSizeCount = 1; dpCI.pPoolSizes = &ps;
+        VK(vkCreateDescriptorPool(device, &dpCI, nullptr, &texPool));
+        VkDescriptorSetAllocateInfo dsAI{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
+        dsAI.descriptorPool = texPool; dsAI.descriptorSetCount = 1; dsAI.pSetLayouts = &texSetLayout;
+        VK(vkAllocateDescriptorSets(device, &dsAI, &texSet));
+        VkDescriptorBufferInfo dbi{ssboBuf, 0, VK_WHOLE_SIZE};
+        VkWriteDescriptorSet wds{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+        wds.dstSet = texSet; wds.dstBinding = 0; wds.descriptorCount = 1;
+        wds.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+        wds.pBufferInfo = &dbi;
+        vkUpdateDescriptorSets(device, 1, &wds, 0, nullptr);
+        std::printf("[%s] ssbo %dx%d vec4 (%llu bytes) bound to set 0 binding 0\n", animName, n, n,
+                    (unsigned long long)bytes);
+    }
+
     auto destroyTexture = [&]() {
+        if (ssboBuf) {
+            vkDestroyDescriptorPool(device, texPool, nullptr);
+            vkDestroyDescriptorSetLayout(device, texSetLayout, nullptr);
+            vkDestroyBuffer(device, ssboBuf, nullptr);
+            vkFreeMemory(device, ssboMem, nullptr);
+        }
         if (!texImage) return;
         vkDestroyDescriptorPool(device, texPool, nullptr);
         vkDestroyDescriptorSetLayout(device, texSetLayout, nullptr);

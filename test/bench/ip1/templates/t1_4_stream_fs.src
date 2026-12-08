@@ -1,0 +1,26 @@
+# IP1 T1.4 — STREAM ${KERNEL}: ${READS} texture read(s) + one framebuffer write per pixel.
+# Generated from test/bench/ip1/templates/t1_4_stream_fs.src.
+#
+# The host binds a ${TEX}x${TEX} RGBA8 texture (--texture ${TEX}), twice the
+# render size per axis, so the bilinear footprint of pixel (i, j) is exactly
+# texels 2i..2i+1 x 2j..2j+1 (sample point at 2i+0.5 / 2j+0.5, weights 1/2):
+# every texel is read once per frame and no two pixels share a cache line's
+# worth of reuse. That is STREAM in a fragment shader: bandwidth bound, with
+# almost no arithmetic.
+#   copy   c = a
+#   triad  c = a + s*b, b the second stream half a texture further in v, so
+#          its texels come back ${TEX}/2 texel rows (MBs of traffic) later
+#          and miss the cache again. Scaled by 2/3 to stay inside [0, 1].
+# fma() is explicit so both backends do the same rounding.
+
+uniform float uTime;
+uniform sampler2D tex;
+in vec2 vUV;
+out vec4 FragColor;
+
+@entry @stage(fragment)
+fn void main() {
+    vec4 a = texture(tex, vUV);
+${BODY}
+    FragColor = vec4(c.x, c.y, c.z, 1.0);
+}

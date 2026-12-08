@@ -165,6 +165,9 @@ struct Interface {
     spirv::GlobalVariableOp discarded;
     // Name of the gl_Position output (empty if none); see glToVulkanClip.
     std::string positionOutput;
+    // True when that output is member 0 of a gl_PerVertex block (vertex
+    // stage), so stores to it go through an access chain.
+    bool positionInBlock = false;
     Stage stage = Stage::Fragment;
 };
 
@@ -211,8 +214,11 @@ struct StoreOutputLowering : InterfacePattern<StoreOutputOp> {
         auto it = io.outputs.find(op.getName());
         if (it == io.outputs.end()) return op.emitError("stage output has no SPIR-V variable");
         Value v = a.getValue();
-        if (io.stage == Stage::Vertex && op.getName() == io.positionOutput) v = glToVulkanClip(r, op.getLoc(), v);
+        bool isPosition = io.stage == Stage::Vertex && op.getName() == io.positionOutput;
+        if (isPosition) v = glToVulkanClip(r, op.getLoc(), v);
         Value p = spirv::AddressOfOp::create(r, op.getLoc(), it->second);
+        if (isPosition && io.positionInBlock)
+            p = spirv::AccessChainOp::create(r, op.getLoc(), p, ValueRange{cI32(r, op.getLoc(), 0)});
         r.replaceOpWithNewOp<spirv::StoreOp>(op, p, v);
         return success();
     }
@@ -999,14 +1005,39 @@ LogicalResult buildInterface(ModuleOp module, spirv::ModuleOp spv, const TypeCon
         } else if (auto out = dyn_cast<OutputOp>(&op)) {
             Type t = tc.convertType(out.getType());
             if (!t) return out.emitError("cannot lower output type");
-            auto g = spirv::GlobalVariableOp::create(b, out.getLoc(), spirv::PointerType::get(t, spirv::StorageClass::Output),
-                                                     out.getSymName());
+            std::optional<spirv::BuiltIn> bi;
             if (out.getBuiltin()) {
-                auto bi = spirvBuiltin(*out.getBuiltin());
+                bi = spirvBuiltin(*out.getBuiltin());
                 if (!bi) return out.emitError("builtin has no SPIR-V equivalent");
-                g->setAttr("built_in", b.getStringAttr(spirv::stringifyBuiltIn(*bi)));
+            }
+            // A vertex shader's gl_Position goes into a gl_PerVertex block
+            // { vec4 Position; float PointSize; }, as glslang emits it, rather
+            // than a lone BuiltIn variable. Both are valid, but the PowerVR
+            // driver (BXE-2-32, K1) runs vertex shaders ~5 % slower without a
+            // PointSize member in the block (IP1 T1.10: ico6/teddy 3-5 % of
+            // frame time; a Position-only block is no better). PointSize stays
+            // unwritten, which is legal outside point topologies. ClipDistance
+            // and CullDistance are left out: they would need capabilities.
+            bool perVertex = bi && *bi == spirv::BuiltIn::Position && entry.stage == Stage::Vertex;
+            Type varType = t;
+            if (perVertex) {
+                using MD = spirv::StructType::MemberDecorationInfo;
+                auto builtinAttr = [&](spirv::BuiltIn x) { return b.getI32IntegerAttr(static_cast<int32_t>(x)); };
+                varType = spirv::StructType::get(
+                    {t, b.getF32Type()}, {},
+                    {MD(0, spirv::Decoration::BuiltIn, builtinAttr(spirv::BuiltIn::Position)),
+                     MD(1, spirv::Decoration::BuiltIn, builtinAttr(spirv::BuiltIn::PointSize))},
+                    {spirv::StructType::StructDecorationInfo(spirv::Decoration::Block, UnitAttr::get(ctx))});
+            }
+            auto g = spirv::GlobalVariableOp::create(
+                b, out.getLoc(), spirv::PointerType::get(varType, spirv::StorageClass::Output), out.getSymName());
+            if (bi) {
+                if (!perVertex) g->setAttr("built_in", b.getStringAttr(spirv::stringifyBuiltIn(*bi)));
                 if (*bi == spirv::BuiltIn::FragDepth) entry.writesFragDepth = true;
-                if (*bi == spirv::BuiltIn::Position) io.positionOutput = out.getSymName().str();
+                if (*bi == spirv::BuiltIn::Position) {
+                    io.positionOutput = out.getSymName().str();
+                    io.positionInBlock = perVertex;
+                }
             } else {
                 uint32_t l = out.getLocation() ? *out.getLocation() : outLoc;
                 if (!out.getLocation()) outLoc += locationSlots(out.getType());
@@ -1213,6 +1244,14 @@ struct ConvertShaderToSPIRVPass
         patterns.add<ArrayExtractLowering, ArrayInsertLowering, ArrayConstructLowering,
                      StructExtractLowering, StructInsertLowering, StructConstructLowering>(tc, ctx);
         patterns.add<BoolReductionLowering>(tc, ctx, /*benefit=*/2);
+        // pow -> plain GLSL.std.450 Pow, ahead of the stock math pattern. That
+        // one wraps Pow in negative-base handling (|x|, an integer test of y
+        // with FRem/ConvertFToS, the sign from y's parity, two Selects) to give
+        // C semantics; the shader language follows GLSL, where pow is
+        // undefined for x < 0 (and for x == 0, y <= 0), so the plain op is
+        // correct and what glslang emits. The wrapper cost 3-7 % of GPU time
+        // on the mesh shaders against the GLSL baseline (IP1 T1.10, PowerVR).
+        patterns.add<DirectLowering<math::PowFOp, spirv::GLPowOp>>(tc, ctx, /*benefit=*/2);
         populateBuiltinFuncToSPIRVPatterns(tc, patterns);  // func.func itself
         populateFuncToSPIRVPatterns(tc, patterns);         // call / return
         arith::populateArithToSPIRVPatterns(tc, patterns);

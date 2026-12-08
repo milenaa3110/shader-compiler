@@ -1,0 +1,32 @@
+# IP1 T1.4 diagnostic — ${FMAS} FMAs per pixel, loop shape: ${SHAPE}.
+# Generated from test/bench/ip1/templates/t1_4_fma_diag_fs.src.
+#
+# Same work as t1_4_intensity_fs.src (one streamed read of a ${TEX}x${TEX}
+# texture, four vec4 FMA chains, 16 FMAs per iteration); only the loop
+# structure differs, to locate the PowerVR anomaly seen in v12 (fma4096 on
+# the GPU 17x slower than fma1024 for 4x the work, with SPIR-V identical
+# except for the loop bound):
+#   flat     for (i < ITERS)                       — as the measured variants
+#   nested   for (o < OUTER) for (i < INNER)       — same count, short inner loop
+#   dynamic  for (i < ITERS + int(min(uTime, 0.0))) — the bound is ITERS at run
+#            time (uTime >= 0) but not a compile-time constant, so the driver
+#            cannot fully unroll it.
+
+uniform float uTime;
+uniform sampler2D tex;
+in vec2 vUV;
+out vec4 FragColor;
+
+@entry @stage(fragment)
+fn void main() {
+    vec4 t = texture(tex, vUV) * 0.5;
+    vec4 a0 = t;
+    vec4 a1 = t.yzwx;
+    vec4 a2 = t.zwxy;
+    vec4 a3 = t.wxyz;
+    vec4 k = vec4(0.9993, 0.9989, 0.9997, 0.9991);
+    vec4 c = vec4(0.0007, 0.0011, 0.0003, 0.0009);
+${LOOP}
+    vec4 s = (a0 + a1 + a2 + a3) * 0.25;
+    FragColor = vec4(s.x, s.y, (s.z + s.w) * 0.5, 1.0);
+}

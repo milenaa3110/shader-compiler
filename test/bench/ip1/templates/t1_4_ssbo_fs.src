@@ -1,0 +1,30 @@
+# IP1 T1.4 — STREAM ${KERNEL} over an SSBO: ${READS} vec4 load(s) + one framebuffer write per pixel.
+# Generated from test/bench/ip1/templates/t1_4_ssbo_fs.src.
+#
+# The same STREAM as t1_4_stream_fs.src, but without a sampler: the host
+# binds a ${N}x${N} array of vec4 (--ssbo ${N}, 16 B per element, row-major,
+# procedural_texture.h's bytes / 255) at binding 0, one element per pixel,
+# and the shader indexes it directly. No filtering and no address
+# arithmetic beyond y * W + x, so on the CPU the load is a plain memory
+# access and the frame time is bounded by DRAM bandwidth, not by the
+# software bilinear sampler.
+#   copy   c = a[i]
+#   triad  c = a[i] + s * a[j], j the element half a frame further down, so
+#          its line comes back ${N}/2 rows (MBs of traffic) later and misses
+#          the cache again. Scaled by 2/3 to stay inside [0, 1].
+# The index comes from vUV (pixel centre (i + 0.5) / W, so the floor has
+# half a pixel of margin against last-bit differences between backends).
+
+uniform float uTime;
+layout(std430, binding=0) readonly buffer vec4 sdata[];
+in vec2 vUV;
+out vec4 FragColor;
+
+@entry @stage(fragment)
+fn void main() {
+    int x = int(vUV.x * ${N}.0);
+    int y = int(vUV.y * ${N}.0);
+    vec4 a = sdata[y * ${N} + x];
+${BODY}
+    FragColor = vec4(c.x, c.y, c.z, 1.0);
+}

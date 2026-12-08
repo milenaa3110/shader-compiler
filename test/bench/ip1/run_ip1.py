@@ -9,6 +9,9 @@ variant in manifest.json and every size it measures these modes:
   vulkan-rb        the same, plus reading every frame back into host memory
                    (--readback): the cost when the CPU consumes the image,
                    which the RISC-V path always has in memory anyway
+  vulkan-glsl      the same host with the GLSL baseline: the variant's source
+                   as plain GLSL through glslangValidator (<name>.glsl.*.spv)
+  vulkan-glslopt   the same + spirv-opt -O (<name>.glslopt.*.spv)
 all at the same size, frame count and vertex count.
 
 Phases (T1.9): every frame line also carries non-overlapping per-phase
@@ -60,7 +63,8 @@ what it measured.
   Usage (on the board, in the bundle directory):
     python3 run_ip1.py [--frames 60] [--warmup-frames 5] [--repeats 5]
         [--threads N] [--sizes 256 1024] [--names a b ...]
-        [--modes scalar packet vulkan vulkan-rb] [--out results/<timestamp>]
+        [--modes scalar packet vulkan vulkan-rb vulkan-glsl vulkan-glslopt]
+        [--out results/<timestamp>]
         [--sample-ms 100] [--cool-to 65] [--cool-max 90] [--parity-warn 3]
         [--max-process-s 10]
 """
@@ -82,6 +86,7 @@ RV_FRAME = re.compile(r"\] frame (\d+) t=\S+\s+" + NUM + r" ms")
 VK_FRAME = re.compile(r"\] frame (\d+) t=\S+\s+host " + NUM + r" ms\s+device (?:" + NUM + r" ms|n/a)")
 PHASE = re.compile(r"(\w+) " + NUM)
 RV_PHASES = ("vertex", "clear", "setup", "raster")
+ALL_MODES = ("scalar", "packet", "vulkan", "vulkan-rb", "vulkan-glsl", "vulkan-glslopt")
 VK_PHASES = ("record", "submit", "wait", "readback")
 STAGES = re.compile(r"\[pipeline\] mode=(\S+) VS=(\S+) FS=(\S+) packet_width=(\d+) fallback=(\S+)")
 DEVICE = re.compile(r"Vulkan device: (.*\(type=(.*)\))")
@@ -293,9 +298,11 @@ def main():
     p.add_argument("--threads", type=int, default=os.cpu_count())
     p.add_argument("--sizes", type=int, nargs="+")
     p.add_argument("--names", nargs="+")
-    p.add_argument("--modes", nargs="+", choices=("scalar", "packet", "vulkan", "vulkan-rb"),
+    p.add_argument("--modes", nargs="+", choices=ALL_MODES,
                    default=["scalar", "packet", "vulkan", "vulkan-rb"])
     p.add_argument("--vk-host", type=Path, default=HERE / "spirv_vulkan_host")
+    p.add_argument("--vk-mesh-host", type=Path, default=HERE / "spirv_vulkan_mesh_host",
+                   help="Vulkan host for kind=mesh variants (T1.5)")
     p.add_argument("--out", type=Path)
     p.add_argument("--allow-cpu-vulkan", action="store_true",
                    help="accept a CPU Vulkan device (LavaPipe); only for testing the runner off the board")
@@ -315,8 +322,13 @@ def main():
     variants = [v for v in manifest["variants"] if not a.names or v["name"] in a.names]
     if a.names and len(variants) != len(a.names):
         p.error("unknown name in --names")
-    if any(m.startswith("vulkan") for m in a.modes) and not a.vk_host.exists():
-        p.error(f"missing {a.vk_host}; run build_vk_host.sh first")
+    if any(m.startswith("vulkan") for m in a.modes):
+        need = {a.vk_host} if any(v.get("kind", "fragment") == "fragment" for v in variants) else set()
+        if any(v.get("kind") == "mesh" for v in variants):
+            need.add(a.vk_mesh_host)
+        for h in need:
+            if not h.exists():
+                p.error(f"missing {h}; run build_vk_host.sh first")
     out = (a.out or HERE / "results" / time.strftime("%Y%m%d-%H%M%S")).resolve()
     out.mkdir(parents=True, exist_ok=True)
 
@@ -342,15 +354,30 @@ def main():
         wdir = out / key
         wdir.mkdir(exist_ok=True)
         tex = ["--texture", v["texture"]] if v.get("texture") else []
+        if v.get("ssbo"):
+            tex += ["--ssbo", v["ssbo"]]
         def make_cmd(mode, frames):
+            # The GLSL modes differ from "vulkan" only in the .spv pair.
+            spv = {"vulkan-glsl": ".glsl", "vulkan-glslopt": ".glslopt"}.get(mode, "")
+            vert, frag = d / f"{n}{spv}.vert.spv", d / f"{n}{spv}.frag.spv"
+            if v.get("kind") == "mesh":
+                # Mesh hosts: positional <name> <frames> <mesh-spec>; an OBJ
+                # path in the manifest is relative to the bundle.
+                spec = v["mesh"] if v["mesh"].startswith("icosphere:") else str(HERE / v["mesh"])
+                if mode in ("scalar", "packet"):
+                    return [d / f"{n}.rv", n, frames, spec, "--size", f"{size}x{size}",
+                            "--packet-mode", mode, "--no-video"]
+                return [a.vk_mesh_host, vert, frag, n, frames, spec,
+                        "--size", f"{size}x{size}", "--no-video",
+                        *(["--readback"] if mode == "vulkan-rb" else [])]
             if mode in ("scalar", "packet"):
                 return [d / f"{n}.rv", "--size", f"{size}x{size}", "--frames", frames,
                         "--verts", v["verts"], "--packet-mode", mode, "--no-video", *tex]
-            return [a.vk_host, d / f"{n}.vert.spv", d / f"{n}.frag.spv", n, frames,
+            return [a.vk_host, vert, frag, n, frames,
                     size, size, v["verts"], "--no-video", *tex, *(["--readback"] if mode == "vulkan-rb" else [])]
-        modes = [m for m in ("scalar", "packet", "vulkan", "vulkan-rb") if m in a.modes]
+        modes = [m for m in ALL_MODES if m in a.modes]
         print(f"[{i}/{len(work)}] {key}", flush=True)
-        w = {"variant": n, "test": v["test"], "params": v["params"], "size": size, "verts": v["verts"],
+        w = {"variant": n, "test": v["test"], "params": v["params"], "size": size, "verts": v.get("verts"),
              "frames": {}, "commands": {}, "state_before": board_state(), "samples": {m: [] for m in modes}}
         try:
             # The warm-up process is short (warmup + 3 frames) and sets each

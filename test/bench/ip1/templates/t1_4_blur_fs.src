@@ -1,0 +1,22 @@
+# IP1 T1.4 — blur, radius ${R}: one horizontal Gaussian pass, ${TAPS} taps per pixel.
+# Generated from test/bench/ip1/templates/t1_4_blur_fs.src (sigma = ${SIGMA}).
+#
+# One pass of a separable blur (the same pass blur_cs does per row), as a
+# fragment shader over a ${TEX}x${TEX} texture at the render size: pixel
+# centres land on texel centres, so every tap is one texel and neighbouring
+# pixels share 2r of their 2r+1 texels (high reuse, unlike STREAM). The
+# weights are normalised literals written by the generator. Sweeping r
+# moves the pass from bandwidth bound (r = 1) to load/FMA bound (r = 16).
+
+uniform float uTime;
+uniform sampler2D tex;
+in vec2 vUV;
+out vec4 FragColor;
+
+@entry @stage(fragment)
+fn void main() {
+    vec2 uv = vUV;
+    vec4 sum = vec4(0.0, 0.0, 0.0, 0.0);
+${SAMPLES}
+    FragColor = vec4(sum.x, sum.y, sum.z, 1.0);
+}
